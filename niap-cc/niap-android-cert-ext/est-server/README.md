@@ -5,11 +5,12 @@
 >
 > **Deployment options:**
 >
-> | Option | Environment | EST enroll | mTLS test | Docker required |
-> |--------|------------|-----------|-----------|-----------------|
+> | Option | Environment | EST enroll | mTLS + OCSP staple | Docker required |
+> |--------|------------|-----------|--------------------|-----------------|
+> | **Native (`build_native.sh` / `run_native.sh`)** | macOS / Linux dev machine | ✅ | ✅ | No |
+> | **Local Docker** | Personal dev machine only | ✅ | ✅ | Yes |
 > | **Cloud Run** | Company device, any machine | ✅ | ❌ | No |
 > | **Cloud Run + LB** | Company GCP with budget | ✅ | ✅ | No |
-> | **Local Docker** | Personal dev machine only | ✅ | ✅ | Yes |
 >
 > `gcloud run deploy --source .` builds on Google Cloud Build —
 > no local Docker installation required.
@@ -99,9 +100,62 @@ Set `EST_CERT_PROFILE` in `docker-compose.yml`:
 **Client certificates issued by libest (both profiles):**
 - SHA-384 signature, AKID, SKID, KeyUsage, EKU (clientAuth)
 
+### Mandatory OCSP Stapling
+
+`NiapCertHelper` and `NiapCertManager.verifyMtls()` / `getSslSocketFactory()` enforce **mandatory OCSP stapling** (failing closed with `Revocation status unavailable: server did not staple an OCSP response` when no staple is present) and require the OCSP response to be signed with SHA-384 (`ecdsa-with-SHA384` / `sha384WithRSAEncryption`).
+
+Both the **native runner** (`run_native.sh`) and the **Docker entrypoint** (`entrypoint.sh` + `nginx.conf`) generate a static SHA-384 OCSP response (`estCA/ocsp_good.der`, valid for `OCSP_DAYS`, default 30 days) on every startup:
+
+1. Record the server certificate serial number as `V` (Valid) in `estCA/ocsp_index.txt`.
+2. Build a DER OCSP request (`openssl ocsp -issuer cacert.crt -cert estserver.crt -no_nonce -reqout ocsp_req.der`).
+3. Sign a `good` OCSP response using the EST Root CA key with `-rmd sha384 -ndays "${OCSP_DAYS:-30}"` (`-respout ocsp_good.der`).
+4. Staple `ocsp_good.der` on TLS handshakes:
+   - **Native mode**: `openssl s_server -status_file estCA/ocsp_good.der` on port `8081` (mTLS required, `-Verify 2`).
+   - **Docker mode**: NGINX `ssl_stapling on; ssl_stapling_file /opt/estserver/estCA/ocsp_good.der;` on both ports `8443` and `8081`.
+
 ---
 
-## Setup
+## Native Setup (No Docker Required)
+
+Use `build_native.sh` and `run_native.sh` to run the NIAP-profile EST + mTLS server directly on macOS or Linux without Docker or NGINX.
+
+### Prerequisites (Native)
+
+- `git`, `autoconf`, `automake`, `libtool`, C compiler (`cc`/`gcc`)
+- OpenSSL 3.x (on macOS: `brew install openssl@3`; `build_native.sh` auto-detects `/opt/homebrew/opt/openssl@3`)
+- OpenSSL CLI with `s_server -status_file` support (`OPENSSL=/opt/homebrew/bin/openssl` by default on macOS if present)
+- `python3` (for serving `/cacert.pem` and `/health` on port `8080`)
+
+### 1. Build Cisco libest natively
+
+```bash
+cd est-server
+./build_native.sh
+```
+
+This clones `cisco/libest`, patches `default_md = sha384`, injects OpenSSL 3.x `FIPS_mode` compatibility stubs, and builds `build/libest/example/server/.libs/estserver`.
+
+### 2. Start the native servers
+
+```bash
+./run_native.sh
+```
+
+On first run, `run_native.sh` creates a NIAP-profile P-384 / SHA-384 Root CA and server certificate (with AKID, SKID, KeyUsage, EKU `serverAuth` + `id-kp-cmcRA`, SAN `DNS:est-server, DNS:localhost, IP:127.0.0.1, IP:10.0.2.2`) under `local_run/estCA/` (gitignored). On every start, it regenerates `local_run/estCA/ocsp_good.der` and launches:
+
+- `http://127.0.0.1:8080/cacert.pem` and `/health` — Python HTTP server
+- `https://localhost:8443/.well-known/est/` — Cisco `libest` (`estserver`)
+- `https://localhost:8081/protected/` — `openssl s_server` with `-Verify 2` (mTLS required), NIAP cipher allowlist, and `-status_file local_run/estCA/ocsp_good.der`
+
+To also launch a negative-test mTLS listener **without** OCSP stapling (to verify the client rejects missing staples):
+
+```bash
+NO_STAPLE_PORT=8083 ./run_native.sh
+```
+
+---
+
+## Docker Setup
 
 ### 1. Check out the repository
 
@@ -571,8 +625,10 @@ To provide cryptographic verification of the TLS and mTLS handshakes (e.g., conf
 est-server/
 ├── Dockerfile          Multi-stage build: compiles Cisco libest from source
 ├── docker-compose.yml  Local dev/test Compose definition
-├── nginx.conf          mTLS reverse proxy (ports 8443/8080)
-├── entrypoint.sh       CA init → estserver start → NGINX start
+├── nginx.conf          mTLS reverse proxy with static OCSP stapling (ports 8443/8081/8080)
+├── entrypoint.sh       CA init → static SHA-384 OCSP staple → estserver → NGINX
+├── build_native.sh     Native macOS/Linux build script for Cisco libest
+├── run_native.sh       Native runner (HTTP :8080, libest :8443, OpenSSL mTLS+OCSP :8081)
 └── README.md           This guide
 ```
 

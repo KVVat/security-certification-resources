@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+ Copyright 2026 The Android Open Source Project
+
+ Licensed under the Apache License, Version 2.0 (the "License");
+ you may not use this file except in compliance with the License.
+ You may obtain a copy of the License at
+
+     http://www.apache.org/licenses/LICENSE-2.0
+
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS,
+ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ See the License for the specific language governing permissions and
+ limitations under the License.
+-->
+<resources>
+    <string name="app_title">NIAP TLS Validator</string>
+    <string name="section_target">Target Endpoint</string>
+    <string name="label_preset">Preset</string>
+    <string name="label_url">Target URL</string>
+    <string name="hint_url">https://localhost:9443/</string>
+
+    <string name="section_options">Client Options</string>
+    <string name="label_api">HTTP Client API</string>
+    <string name="api_https_url_connection">HttpsURLConnection</string>
+    <string name="api_okhttp">OkHttp</string>
+    <string name="label_repeat">Repeat count</string>
+    <string name="hint_repeat">1</string>
+    <string name="checkbox_force_tls12_wire">Force TLS 1.2 wire-capture path (test)</string>
+
+    <string name="section_credentials">Trust Anchor &amp; Client Certificate</string>
+    <string name="label_ca">Trust anchor (CA)</string>
+    <string name="ca_none">None (system trust anchors)</string>
+    <string name="btn_import_ca">Import CA (PEM/DER)</string>
+    <string name="btn_clear">Clear</string>
+
+    <string name="label_client_p12">Client certificate (PKCS#12)</string>
+    <string name="p12_none">None (server auth only)</string>
+    <string name="btn_import_p12">Import PKCS#12</string>
+    <string name="label_p12_password">PKCS#12 password</string>
+    <string name="hint_p12_password">changeit</string>
+
+    <string name="btn_run">Run Test</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="section_results">Results</string>
+    <string name="results_placeholder">Select a target and tap Run Test.</string>
+    <string name="status_running">Running %1$s via %2$s (repeat=%3$d)…</string>
+    <string name="status_succeeded">Result: SUCCEEDED</string>
+    <string name="status_failed">Result: FAILED</string>
+    <string name="status_cancelled">Result: CANCELLED</string>
+    <string name="error_empty_url">Please enter a target URL.</string>
+    <string name="imported_label">Imported: %1$s</string>
+    <string name="import_failed">Import failed: %1$s</string>
+</resources>

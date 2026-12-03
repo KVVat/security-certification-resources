@@ -309,7 +309,15 @@ if (certManager.hasEnrollment("my_secure_identity")) {
 
 ## 📱 Using `validator-test-app`
 
-`validator-test-app` (`com.example.niap.cert.ext.testapp`, built in `strict` and `relaxed` flavors) exercises `cert-lib` over both `HttpsURLConnection` and `OkHttp`. On launch it displays and logs a build identifier (`versionName`, build time, and git SHA) to confirm which build is installed on the device.
+`validator-test-app` (`com.example.niap.cert.ext.testapp`, built in `strict` and `relaxed` flavors) exercises `cert-lib` over both `HttpsURLConnection` and `OkHttp`. On launch it displays and logs a build identifier (`versionName`, flavor, build time, and git SHA) to confirm which build is installed on the device.
+
+### Interactive Mode (Manual Testing)
+
+Launching `validator-test-app` from the device launcher (without the `openurl` intent extra) opens an interactive screen for manual evaluation without crafting `adb` commands:
+* **Header**: displays the build identifier, device Android SDK level, and `cert-lib`'s runtime stapled-OCSP capability (TLS 1.2 + TLS 1.3 when the public `ExtendedSSLSession.getStatusResponses()` API is available, or TLS 1.2 only with wire capture on API ≤ 36).
+* **Target selection**: choose from presets — local reproduction server (`https://localhost:9443/`, requires `adb reverse tcp:9443 tcp:9443`), local EST server (`https://localhost:8443/.well-known/est/cacerts`), local mTLS endpoint (`https://localhost:8081/protected/`), and public examples (`csrc.nist.gov`, `www.whitehouse.gov`, `www.google.com`, `www.wikipedia.org`, `example.com`) — or enter any custom HTTPS URL. Public examples are only expected to succeed if the server satisfies the NIAP TLS/X.509 profile and staples a compliant OCSP response.
+* **Client options & credentials**: switch between `HttpsURLConnection` and `OkHttp`, set a repeat count (e.g., `2` for session resumption), optionally import a custom CA (PEM/DER) or client PKCS#12 keystore (with password) via the system document picker into app-private storage, and (in debuggable builds only) toggle the test-only TLS 1.2 wire-capture hook.
+* **Results**: displays per-request HTTP status code (or exact TLS/X.509/OCSP error message), negotiated protocol, cipher suite, session ID, and `resumed` flag.
 
 ### Supported Intent Extras (`com.example.niap.cert.ext.testapp/.MainActivity`)
 

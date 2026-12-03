@@ -40,3 +40,6 @@ bin/
 
 # TLS lab reproduction harness generated artifacts
 tools/tls-lab-repro/out/
+
+# Native EST server runtime CA/keys/OCSP artifacts
+est-server/local_run/

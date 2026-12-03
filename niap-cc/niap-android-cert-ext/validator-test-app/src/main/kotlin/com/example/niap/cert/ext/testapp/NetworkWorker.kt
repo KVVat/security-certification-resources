@@ -25,6 +25,7 @@ import androidx.work.WorkerParameters
 import com.android.niap.cert.validator.NiapCertHelper
 import com.android.niap.cert.validator.NiapTlsPolicy
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.io.InputStream
 import java.net.URL
 import java.security.KeyStore
@@ -47,17 +48,21 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
     )
 
     override fun doWork(): Result {
-        val urlString = inputData.getString("url") ?: return Result.failure()
-        val type = inputData.getString("type") ?: "http"
-        val caB64 = inputData.getString("ca_b64")
-        val clientP12B64 = inputData.getString("client_p12_b64")
-        val clientP12Pass = inputData.getString("client_p12_pass") ?: DEFAULT_P12_PASSWORD
-        val repeat = inputData.getInt("repeat", 1).coerceAtLeast(1)
-        val forceTls12Wire = inputData.getBoolean("force_tls12_wire", false)
+        val urlString = inputData.getString(ValidatorTestConfig.KEY_URL) ?: return Result.failure()
+        val type = inputData.getString(ValidatorTestConfig.KEY_TYPE) ?: TestRequestConfig.TYPE_HTTP
+        val caB64 = inputData.getString(ValidatorTestConfig.KEY_CA_B64)
+        val caPath = inputData.getString(ValidatorTestConfig.KEY_CA_PATH)
+        val clientP12B64 = inputData.getString(ValidatorTestConfig.KEY_CLIENT_P12_B64)
+        val clientP12Path = inputData.getString(ValidatorTestConfig.KEY_CLIENT_P12_PATH)
+        val clientP12Pass = inputData.getString(ValidatorTestConfig.KEY_CLIENT_P12_PASS) ?: DEFAULT_P12_PASSWORD
+        val repeat = inputData.getInt(ValidatorTestConfig.KEY_REPEAT, 1).coerceAtLeast(1)
+        val forceTls12Wire = inputData.getBoolean(ValidatorTestConfig.KEY_FORCE_TLS12_WIRE, false)
         Log.d(
             "NetworkWorker",
             "Starting request to $urlString using $type (repeat=$repeat, forceTls12Wire=$forceTls12Wire)"
         )
+
+        val requestSummaries = mutableListOf<String>()
 
         try {
             if (forceTls12Wire) {
@@ -71,25 +76,18 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
             helper.validateUrl(urlString)
             Log.d("NetworkWorker", "validateUrl passed")
 
-            val caBytes = if (!caB64.isNullOrEmpty()) {
-                Base64.decode(caB64, Base64.DEFAULT)
-            } else {
-                null
-            }
+            val caBytes = loadCredentialBytes(caB64, caPath, "CA")
             val newTrustAnchors: () -> Map<String, InputStream>? = {
                 caBytes?.let { mapOf("test_ca" to ByteArrayInputStream(it)) }
             }
 
-            val clientKeyManager = if (!clientP12B64.isNullOrEmpty()) {
-                loadClientKeyManager(clientP12B64, clientP12Pass)
-            } else {
-                null
-            }
+            val clientP12Bytes = loadCredentialBytes(clientP12B64, clientP12Path, "PKCS#12")
+            val clientKeyManager = clientP12Bytes?.let { loadClientKeyManager(it, clientP12Pass) }
 
             var prevSnapshot: SessionSnapshot? = null
             var lastResponseCode = -1
 
-            if (type == "okhttp3") {
+            if (type == TestRequestConfig.TYPE_OKHTTP3) {
                 Log.d("NetworkWorker", "Configuring OkHttp")
                 val capturedSession = AtomicReference<SSLSession?>(null)
                 val client = helper.configureOkHttp(
@@ -116,18 +114,20 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                         lastResponseCode = response.code
                         // Drain body so TLS 1.3 post-handshake NewSessionTicket records are processed.
                         response.body?.bytes()
-                        prevSnapshot = logRequestResult(
+                        prevSnapshot = recordRequestResult(
                             index = i,
                             total = repeat,
                             responseCode = lastResponseCode,
                             session = capturedSession.get(),
-                            prevSnapshot = prevSnapshot
+                            prevSnapshot = prevSnapshot,
+                            summaries = requestSummaries
                         )
                     }
                     client.connectionPool.evictAll()
                 }
                 Log.d("NetworkWorker", "OkHttp Response Code: $lastResponseCode")
-                return Result.success()
+                val output = buildResultOutput(requestSummaries, lastResponseCode, error = null)
+                return Result.success(output)
             } else {
                 val url = URL(urlString)
                 for (i in 1..repeat) {
@@ -161,31 +161,49 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                         } catch (_: Exception) {
                             // Ignore body read errors once status code is obtained.
                         }
-                        prevSnapshot = logRequestResult(
+                        prevSnapshot = recordRequestResult(
                             index = i,
                             total = repeat,
                             responseCode = lastResponseCode,
                             session = capturedSession,
-                            prevSnapshot = prevSnapshot
+                            prevSnapshot = prevSnapshot,
+                            summaries = requestSummaries
                         )
                     } finally {
                         connection.disconnect()
                     }
                 }
                 Log.d("NetworkWorker", "Response Code: $lastResponseCode")
-                return Result.success()
+                val output = buildResultOutput(requestSummaries, lastResponseCode, error = null)
+                return Result.success(output)
             }
         } catch (e: Exception) {
             Log.e("NetworkWorker", "Connection failed", e)
-            val output = Data.Builder()
-                .putString("error", e.message)
-                .build()
+            val errorText = ValidatorTestConfig.formatExceptionMessage(e)
+            val output = buildResultOutput(requestSummaries, lastResponseCode = -1, error = errorText)
             return Result.failure(output)
         }
     }
 
-    private fun loadClientKeyManager(p12B64: String, password: String): X509KeyManager {
-        val p12Bytes = Base64.decode(p12B64, Base64.DEFAULT)
+    private fun loadCredentialBytes(b64: String?, path: String?, label: String): ByteArray? {
+        if (!b64.isNullOrEmpty()) {
+            return Base64.decode(b64, Base64.DEFAULT)
+        }
+        if (!path.isNullOrEmpty()) {
+            val baseDir = applicationContext.filesDir.canonicalFile
+            val target = File(path).canonicalFile
+            if (!target.path.startsWith(baseDir.path + File.separator)) {
+                throw SecurityException("Refusing to read $label file outside app-private storage")
+            }
+            if (!target.isFile) {
+                throw IllegalStateException("Imported $label file not found")
+            }
+            return target.readBytes()
+        }
+        return null
+    }
+
+    private fun loadClientKeyManager(p12Bytes: ByteArray, password: String): X509KeyManager {
         val passChars = password.toCharArray()
         val keyStore = KeyStore.getInstance("PKCS12")
         ByteArrayInputStream(p12Bytes).use { input ->
@@ -204,12 +222,13 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
         return keyManager
     }
 
-    private fun logRequestResult(
+    private fun recordRequestResult(
         index: Int,
         total: Int,
         responseCode: Int,
         session: SSLSession?,
-        prevSnapshot: SessionSnapshot?
+        prevSnapshot: SessionSnapshot?,
+        summaries: MutableList<String>
     ): SessionSnapshot {
         val snapshot = captureSessionSnapshot(session)
         val resumed = prevSnapshot != null &&
@@ -222,7 +241,53 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
                 "protocol=${snapshot.protocol} cipher=${snapshot.cipher} " +
                 "sessionId=${snapshot.sessionIdHex} created=${snapshot.creationTime} resumed=$resumed"
         )
+        summaries.add(
+            ValidatorTestConfig.formatUiRequestSummary(
+                index = index,
+                total = total,
+                responseCode = responseCode,
+                protocol = snapshot.protocol,
+                cipher = snapshot.cipher,
+                sessionIdHex = snapshot.sessionIdHex,
+                resumed = resumed
+            )
+        )
+        setProgressAsync(
+            Data.Builder()
+                .putStringArray(ValidatorTestConfig.KEY_RESULTS, boundedResults(summaries))
+                .build()
+        )
         return snapshot
+    }
+
+    private fun buildResultOutput(
+        summaries: List<String>,
+        lastResponseCode: Int,
+        error: String?
+    ): Data {
+        val builder = Data.Builder()
+            .putStringArray(ValidatorTestConfig.KEY_RESULTS, boundedResults(summaries))
+        if (lastResponseCode >= 0) {
+            builder.putInt(ValidatorTestConfig.KEY_LAST_RESPONSE_CODE, lastResponseCode)
+        }
+        if (error != null) {
+            builder.putString(ValidatorTestConfig.KEY_ERROR, error.take(MAX_ERROR_CHARS))
+        }
+        return builder.build()
+    }
+
+    private fun boundedResults(summaries: List<String>): Array<String> {
+        val kept = ArrayList<String>(summaries.size)
+        var chars = 0
+        for (line in summaries) {
+            if (chars + line.length > MAX_RESULTS_CHARS) {
+                kept.add("... (${summaries.size - kept.size} more omitted)")
+                break
+            }
+            kept.add(line)
+            chars += line.length
+        }
+        return kept.toTypedArray()
     }
 
     private fun captureSessionSnapshot(session: SSLSession?): SessionSnapshot {
@@ -239,6 +304,8 @@ class NetworkWorker(context: Context, params: WorkerParameters) : Worker(context
     }
 
     companion object {
-        private const val DEFAULT_P12_PASSWORD = "changeit"
+        private const val DEFAULT_P12_PASSWORD = TestRequestConfig.DEFAULT_P12_PASSWORD
+        private const val MAX_RESULTS_CHARS = 6000
+        private const val MAX_ERROR_CHARS = 2000
     }
 }

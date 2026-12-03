@@ -8,13 +8,13 @@ The copy under `security-certification-resources/niap-cc/niap-android-cert-ext` 
 | Item | Value |
 |---|---|
 | Branch | `fix/tls-lab-findings` |
-| Release tag | `resubmission-2026-12-04` (also recorded as `Git Commit` in `MANIFEST.txt`) |
+| Release tag | `resubmission-2026-12-04-r3` (also recorded as `Git Commit` in `MANIFEST.txt`). It supersedes `resubmission-2026-12-04-r2` (r3 adds the updated TestBed suites in agent-test) and `resubmission-2026-12-04` (which also lacks the EST/mTLS test-server stapling, the app network security config fixes and the validator-test-app interactive UI) |
 | Previous submission (2026-11-19) | branch `submission/2026-11-19` (exact snapshot of the earlier package) |
 
 ## 1. Build the package (in this repository)
 
 ```bash
-git checkout resubmission-2026-12-04   # or the branch head for a newer drop
+git checkout resubmission-2026-12-04-r3   # or the branch head for a newer drop
 ./tools/package-submission.sh dist/<yyyyMMdd>
 ```
 

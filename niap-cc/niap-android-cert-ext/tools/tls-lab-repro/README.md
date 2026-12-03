@@ -160,3 +160,7 @@ An independent NIAP evaluation lab can reuse this harness directly without modif
    - **Mutual TLS client authentication** (`mtls-required-no-cert`, `mtls-required-with-cert`)
    - **Session resumption** (`resumption-repeat`)
 5. **Archive `out/matrix_report.md` and `out/logs/`** as objective test evidence (both full TLS wire traces and device-side `NetworkWorker` logs are retained per test case).
+
+### Interactive Mode (Manual Spot Checks)
+
+When `validator-test-app` is launched with the `openurl` intent extra (as used by `run_case.sh`, `run_resumption.sh`, and `run_matrix.sh`), its automated behavior and `NetworkWorker` log format are unchanged. When launched directly from the device launcher without `openurl`, it opens an interactive UI with target presets (including `https://localhost:9443/` for `adb reverse`), `HttpsURLConnection` / `OkHttp` selection, repeat count, document-picker import for CA (PEM/DER) and client PKCS#12 files, a debuggable-only `force_tls12_wire` toggle, and live per-request protocol/cipher/session/error output.

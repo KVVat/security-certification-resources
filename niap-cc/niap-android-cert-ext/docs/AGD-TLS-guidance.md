@@ -230,8 +230,17 @@ Override the profile explicitly with `EXPECTED=api36`, `EXPECTED=api37`, or `EXP
 
 **Test-Only Wire-Capture Override (`force_tls12_wire`):** For cross-version verification (exercising the API ≤ 36 TLS 1.2 wire-capture OCSP path on an API 37+ device), `cert-lib` provides `NiapTlsPolicy.setForceTls12WireCaptureForTesting(context, enabled)` (exposed via the `force_tls12_wire` intent extra in `validator-test-app`). This hook is strictly test-only: it is honoured only when `ApplicationInfo.FLAG_DEBUGGABLE` is set, throws `IllegalStateException` in non-debuggable/release builds, and is **not** part of the evaluated configuration.
 
-### 7.3 Manual Single-Case & Direct `adb` Testing
-To exercise individual scenarios directly via `validator-test-app`:
+### 7.3 Manual Interactive & Direct `adb` Testing
+
+#### Interactive Mode (No `adb` Intent Required)
+An evaluator can also run manual spot checks directly from the device UI by launching `validator-test-app` from the app drawer (without an `openurl` intent extra):
+1. Verify the header at the top of the screen: it displays the installed build identifier (`versionName`, flavor, git SHA, build time), Android SDK level, and `cert-lib`'s runtime OCSP staple capability (TLS 1.2 + TLS 1.3 vs. TLS 1.2 only).
+2. Select a target preset (such as `https://localhost:9443/` after `adb reverse tcp:9443 tcp:9443`, `https://localhost:8443/.well-known/est/cacerts`, `https://localhost:8081/protected/`, or a public example) or type a custom HTTPS URL. Note that public servers are only expected to succeed if they meet the NIAP profile and staple a compliant OCSP response.
+3. Choose the client stack (`HttpsURLConnection` or `OkHttp`), set the repeat count (e.g. `2` to observe session resumption), and optionally import a test CA certificate (PEM/DER) and/or a client PKCS#12 keystore (with password) via the system document picker. In debuggable builds only, a checkbox is also available for the test-only TLS 1.2 wire-capture override.
+4. Tap **Run Test** to execute the requests and inspect the per-request HTTP status code or exact TLS/X.509/OCSP error message, negotiated protocol, cipher suite, session ID, and `resumed` flag.
+
+#### Direct `adb` & Single-Case Harness Testing
+To exercise individual scenarios directly via `validator-test-app` (automation mode is triggered whenever `openurl` is passed):
 
 ```bash
 CA_B64="$(tr -d '\r\n' < tools/tls-lab-repro/out/pki/ca.b64)"

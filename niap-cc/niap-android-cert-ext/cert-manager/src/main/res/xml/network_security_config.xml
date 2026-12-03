@@ -15,8 +15,10 @@
  limitations under the License.
 -->
 <network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Test environment only: allows fetching the local EST test CA (http://localhost:8080/cacert.pem
+         via adb reverse). Production deployments must provision the EST trust anchor out of band. -->
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">testrfc7030.com</domain>
         <domain includeSubdomains="true">localhost</domain>
     </domain-config>
 </network-security-config>

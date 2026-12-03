@@ -182,6 +182,7 @@ keyUsage                = critical,digitalSignature
 extendedKeyUsage        = serverAuth,1.3.6.1.5.5.7.3.28
 # SAN: Android emulator access (10.0.2.2 = host machine) and real device via host IP
 subjectAltName          = @san_names
+authorityInfoAccess     = OCSP;URI:http://localhost:8082
 
 [ san_names ]
 DNS.1 = est-server
@@ -276,6 +277,21 @@ SERVER_EXT_EOF
         -subject -issuer -dates -fingerprint -sha256
     log "libest commit: $(cat ${WORK_DIR}/LIBEST_COMMIT)"
 fi
+
+# =============================================================================
+# Step 2.5: Generate static SHA-384 OCSP staple for NGINX ssl_stapling_file
+#           Regenerated on every start so validity stays fresh across restarts.
+# =============================================================================
+OCSP_DAYS="${OCSP_DAYS:-30}"
+SERVER_SERIAL="$(openssl x509 -in "${PRIV_DIR}/estserver.crt" -noout -serial | cut -d= -f2)"
+printf "V\t301231235959Z\t\t%s\tunknown\t/C=JP/ST=Tokyo/O=NIAP Test Lab/CN=est-server\n" \
+    "${SERVER_SERIAL}" > "${CA_DIR}/ocsp_index.txt"
+openssl ocsp -issuer "${CA_DIR}/cacert.crt" -cert "${PRIV_DIR}/estserver.crt" \
+    -no_nonce -reqout "${CA_DIR}/ocsp_req.der"
+openssl ocsp -reqin "${CA_DIR}/ocsp_req.der" -index "${CA_DIR}/ocsp_index.txt" \
+    -CA "${CA_DIR}/cacert.crt" -rsigner "${CA_DIR}/cacert.crt" -rkey "${PRIV_DIR}/cakey.pem" \
+    -rmd sha384 -ndays "${OCSP_DAYS}" -respout "${CA_DIR}/ocsp_good.der"
+log "Generated static SHA-384 OCSP staple: ${CA_DIR}/ocsp_good.der (valid ${OCSP_DAYS} days)"
 
 # =============================================================================
 # Step 3: Expose CA cert via HTTP for Android TrustStore setup
