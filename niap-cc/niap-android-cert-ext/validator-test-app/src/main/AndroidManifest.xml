@@ -23,7 +23,7 @@
       android:allowBackup="false"
       android:label="NIAP Cert Ext Test App"
       android:supportsRtl="true"
-      android:theme="@style/Theme.AppCompat">
+      android:theme="@android:style/Theme.Material">
     <activity
         android:name=".MainActivity"
         android:exported="true">

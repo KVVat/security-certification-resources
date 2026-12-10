@@ -38,6 +38,8 @@
     <string name="label_client_p12">Client certificate (PKCS#12)</string>
     <string name="p12_none">None (server auth only)</string>
     <string name="btn_import_p12">Import PKCS#12</string>
+    <string name="btn_choose_keychain">Choose from KeyChain</string>
+    <string name="keychain_label">KeyChain: %1$s</string>
     <string name="label_p12_password">PKCS#12 password</string>
     <string name="hint_p12_password">changeit</string>
 

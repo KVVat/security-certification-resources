@@ -21,13 +21,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.security.KeyChain
 import android.util.Log
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.TextView
+import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
 import androidx.work.OneTimeWorkRequest
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
@@ -38,7 +39,7 @@ import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : ComponentActivity() {
 
     private var binding: ActivityMainBinding? = null
     private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -46,8 +47,7 @@ class MainActivity : AppCompatActivity() {
     private var activeWorkId: UUID? = null
     private var importedCaPath: String? = null
     private var importedCaName: String? = null
-    private var importedP12Path: String? = null
-    private var importedP12Name: String? = null
+    private var clientCredential: ClientCredentialState = ClientCredentialState()
     private var lastResultsText: String? = null
     private var suppressNextSpinnerSelection: Boolean = false
     private var isAutomationMode: Boolean = false
@@ -89,8 +89,9 @@ class MainActivity : AppCompatActivity() {
         activeWorkId?.let { outState.putString(STATE_ACTIVE_WORK_ID, it.toString()) }
         importedCaPath?.let { outState.putString(STATE_CA_PATH, it) }
         importedCaName?.let { outState.putString(STATE_CA_NAME, it) }
-        importedP12Path?.let { outState.putString(STATE_P12_PATH, it) }
-        importedP12Name?.let { outState.putString(STATE_P12_NAME, it) }
+        clientCredential.p12Path?.let { outState.putString(STATE_P12_PATH, it) }
+        clientCredential.p12Name?.let { outState.putString(STATE_P12_NAME, it) }
+        clientCredential.keyChainAlias?.let { outState.putString(STATE_KEYCHAIN_ALIAS, it) }
         lastResultsText?.let { outState.putString(STATE_RESULTS_TEXT, it) }
     }
 
@@ -112,6 +113,8 @@ class MainActivity : AppCompatActivity() {
         val clientP12B64 = intent.getStringExtra("client_p12_b64")
         val clientP12Pass =
             intent.getStringExtra("client_p12_pass") ?: TestRequestConfig.DEFAULT_P12_PASSWORD
+        val clientKeyChainAlias =
+            intent.getStringExtra(ValidatorTestConfig.KEY_CLIENT_KEYCHAIN_ALIAS)
         val repeat = (intent.getStringExtra("repeat")?.toIntOrNull()
             ?: intent.getIntExtra("repeat", 1)).coerceAtLeast(1)
         val forceTls12Wire = intent.getBooleanExtra("force_tls12_wire", false) ||
@@ -126,7 +129,8 @@ class MainActivity : AppCompatActivity() {
             TAG,
             "URL to test: $url with type: $type repeat=$repeat " +
                 "forceTls12Wire=$forceTls12Wire " +
-                "hasCa=${!caB64.isNullOrEmpty()} hasClientCert=${!clientP12B64.isNullOrEmpty()}"
+                "hasCa=${!caB64.isNullOrEmpty()} " +
+                "hasClientCert=${!clientP12B64.isNullOrEmpty() || !clientKeyChainAlias.isNullOrBlank()}"
         )
 
         val modeBanner =
@@ -148,7 +152,8 @@ class MainActivity : AppCompatActivity() {
                 forceTls12Wire = forceTls12Wire,
                 caB64 = caB64,
                 clientP12B64 = clientP12B64,
-                clientP12Pass = clientP12Pass
+                clientP12Pass = clientP12Pass,
+                clientKeyChainAlias = clientKeyChainAlias
             )
             val workRequest = OneTimeWorkRequest.Builder(NetworkWorker::class.java)
                 .setInputData(ValidatorTestConfig.buildWorkData(config))
@@ -164,11 +169,22 @@ class MainActivity : AppCompatActivity() {
             .observe(this) { workInfo ->
                 if (workInfo != null && workInfo.state.isFinished) {
                     val status = workInfo.state.name
+                    val results = workInfo.outputData.getStringArray(ValidatorTestConfig.KEY_RESULTS)
                     val error = workInfo.outputData.getString(ValidatorTestConfig.KEY_ERROR)
-                    textView.text = if (error != null) {
-                        "Build: $buildId$modeBanner\nResult: $status\nError: $error"
-                    } else {
-                        "Build: $buildId$modeBanner\nResult: $status"
+                    textView.text = buildString {
+                        append("Build: ")
+                        append(buildId)
+                        append(modeBanner)
+                        append("\nResult: ")
+                        append(status)
+                        if (!results.isNullOrEmpty()) {
+                            append("\n\n")
+                            append(results.joinToString("\n\n"))
+                        }
+                        if (error != null) {
+                            append("\n\nError: ")
+                            append(error)
+                        }
                     }
                 }
             }
@@ -242,6 +258,20 @@ class MainActivity : AppCompatActivity() {
         ui.importP12Button.setOnClickListener {
             pickP12Launcher.launch(arrayOf("*/*"))
         }
+        ui.chooseKeyChainButton.setOnClickListener {
+            KeyChain.choosePrivateKeyAlias(
+                this,
+                { alias ->
+                    if (!alias.isNullOrEmpty()) {
+                        onKeyChainAliasSelected(alias)
+                    }
+                },
+                arrayOf("EC", "RSA"),
+                null,
+                null as Uri?,
+                null
+            )
+        }
         ui.clearP12Button.setOnClickListener {
             clearImportedCredential(isCa = false)
         }
@@ -286,13 +316,19 @@ class MainActivity : AppCompatActivity() {
             importedCaName = caName ?: File(caPath).name
         }
 
+        val keyChainAlias = savedInstanceState?.getString(STATE_KEYCHAIN_ALIAS)
+            ?: prefs.getString(STATE_KEYCHAIN_ALIAS, null)
         val p12Path = savedInstanceState?.getString(STATE_P12_PATH)
             ?: prefs.getString(STATE_P12_PATH, null)
         val p12Name = savedInstanceState?.getString(STATE_P12_NAME)
             ?: prefs.getString(STATE_P12_NAME, null)
-        if (!p12Path.isNullOrEmpty() && File(p12Path).isFile) {
-            importedP12Path = p12Path
-            importedP12Name = p12Name ?: File(p12Path).name
+        clientCredential = when {
+            !keyChainAlias.isNullOrEmpty() -> ClientCredentialState(keyChainAlias = keyChainAlias)
+            !p12Path.isNullOrEmpty() && File(p12Path).isFile -> ClientCredentialState(
+                p12Path = p12Path,
+                p12Name = p12Name ?: File(p12Path).name
+            )
+            else -> ClientCredentialState()
         }
 
         updateCredentialViews()
@@ -308,12 +344,42 @@ class MainActivity : AppCompatActivity() {
             ui.clearCaButton.isEnabled = false
         }
 
-        if (importedP12Path != null) {
-            ui.p12StatusText.text = getString(R.string.imported_label, importedP12Name ?: IMPORTED_P12_FILE)
-            ui.clearP12Button.isEnabled = true
-        } else {
-            ui.p12StatusText.setText(R.string.p12_none)
-            ui.clearP12Button.isEnabled = false
+        when {
+            clientCredential.keyChainAlias != null -> {
+                ui.p12StatusText.text = getString(R.string.keychain_label, clientCredential.keyChainAlias)
+                ui.clearP12Button.isEnabled = true
+            }
+            clientCredential.p12Path != null -> {
+                ui.p12StatusText.text = getString(
+                    R.string.imported_label,
+                    clientCredential.p12Name ?: IMPORTED_P12_FILE
+                )
+                ui.clearP12Button.isEnabled = true
+            }
+            else -> {
+                ui.p12StatusText.setText(R.string.p12_none)
+                ui.clearP12Button.isEnabled = false
+            }
+        }
+    }
+
+    private fun onKeyChainAliasSelected(alias: String) {
+        runOnUiThread {
+            val previousP12Path = clientCredential.p12Path
+            clientCredential = clientCredential.withKeyChainAlias(alias)
+            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+            prefs.edit()
+                .putString(STATE_KEYCHAIN_ALIAS, alias)
+                .remove(STATE_P12_PATH)
+                .remove(STATE_P12_NAME)
+                .apply()
+            updateCredentialViews()
+
+            if (!previousP12Path.isNullOrEmpty()) {
+                ioExecutor.execute {
+                    runCatching { File(previousP12Path).delete() }
+                }
+            }
         }
     }
 
@@ -346,6 +412,7 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         putString(STATE_P12_PATH, destFile.absolutePath)
                         putString(STATE_P12_NAME, displayName)
+                        remove(STATE_KEYCHAIN_ALIAS)
                     }
                 }.apply()
 
@@ -354,8 +421,7 @@ class MainActivity : AppCompatActivity() {
                         importedCaPath = destFile.absolutePath
                         importedCaName = displayName
                     } else {
-                        importedP12Path = destFile.absolutePath
-                        importedP12Name = displayName
+                        clientCredential = clientCredential.withPkcs12(destFile.absolutePath, displayName)
                     }
                     updateCredentialViews()
                 }
@@ -369,13 +435,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearImportedCredential(isCa: Boolean) {
-        val pathToDelete = if (isCa) importedCaPath else importedP12Path
+        val pathToDelete = if (isCa) importedCaPath else clientCredential.p12Path
         if (isCa) {
             importedCaPath = null
             importedCaName = null
         } else {
-            importedP12Path = null
-            importedP12Name = null
+            clientCredential = clientCredential.cleared()
         }
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         prefs.edit().apply {
@@ -385,6 +450,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 remove(STATE_P12_PATH)
                 remove(STATE_P12_NAME)
+                remove(STATE_KEYCHAIN_ALIAS)
             }
         }.apply()
         updateCredentialViews()
@@ -438,8 +504,9 @@ class MainActivity : AppCompatActivity() {
             repeat = repeat,
             forceTls12Wire = forceTls12Wire,
             caPath = importedCaPath,
-            clientP12Path = importedP12Path,
-            clientP12Pass = p12Pass
+            clientP12Path = clientCredential.p12Path,
+            clientP12Pass = p12Pass,
+            clientKeyChainAlias = clientCredential.keyChainAlias
         )
 
         val workRequest = OneTimeWorkRequest.Builder(NetworkWorker::class.java)
@@ -543,6 +610,7 @@ class MainActivity : AppCompatActivity() {
         private const val STATE_CA_NAME = "ca_name"
         private const val STATE_P12_PATH = "p12_path"
         private const val STATE_P12_NAME = "p12_name"
+        private const val STATE_KEYCHAIN_ALIAS = "keychain_alias"
         private const val STATE_RESULTS_TEXT = "results_text"
     }
 }

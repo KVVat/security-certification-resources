@@ -510,17 +510,16 @@ class NiapValidatorTest {
         assertNoHiddenApiDenials(res)
         val req1Ok = res.workerLogs.contains("Request 1/2: Response Code: 200")
         val req2Ok = res.workerLogs.contains("Request 2/2: Response Code: 200")
-        val resumedObserved = if (sdk >= 37) {
+        val serverResumed = if (sdk >= 37) {
             // TLS 1.3 PSK resumption: server trace reports extension_type=psk(41) or Reused
             res.serverOutput.contains("extension_type=psk(41)") ||
                 res.serverOutput.contains("pre_shared_key") ||
-                res.serverOutput.contains("Reused") ||
-                res.workerLogs.contains("resumed=true")
-        } else {
-            // TLS 1.2 resumption: NetworkWorker logs resumed=true and server trace shows Reused / session ticket
-            res.workerLogs.contains("resumed=true") ||
                 res.serverOutput.contains("Reused")
+        } else {
+            res.serverOutput.contains("Reused")
         }
+        val appResumed = Regex("Request 2/2:.*resumed=true").containsMatchIn(res.workerLogs)
+        val resumedObserved = serverResumed && appResumed
         errs.checkThat(
             a.msg("Both requests in repeat=2 must succeed with HTTP 200"),
             res.succeededWith200 && req1Ok && req2Ok,

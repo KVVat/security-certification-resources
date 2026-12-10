@@ -10,6 +10,7 @@ Reusable host-side OpenSSL + `adb` test harness for reproducing and verifying NI
 | `run_case.sh` | Runs a single test case (`http` or `okhttp3`) against `openssl s_server -www -trace`, captures PID-scoped `logcat`, and prints a one-line machine-parsable summary. |
 | `run_resumption.sh` | Keeps one `openssl s_server` alive across multiple launches (`LAUNCHES=N`) or an in-app repeat (`REPEAT=N`), reporting per-connection `pre_shared_key`, `session_ticket`, `session_id`, and server reuse. |
 | `run_matrix.sh` | Executes the full case matrix across `http` and `okhttp3`, auto-selects the expected profile from `ro.build.version.sdk` (`expected_fixed_api36.tsv` for API ≤ 36, `expected_fixed.tsv` for API 37+), and writes a Markdown report to `out/matrix_report.md`. |
+| `manual_servers.sh` | `start` / `status` / `stop`: keeps one `openssl s_server` per scenario running on ports 9443–9455 (with `adb reverse` that is re-applied automatically, and the test CA / client PKCS#12 copied to the device's `Download` folder) for manual testing from the app UI. See [docs/MANUAL-VERIFICATION.md](../../docs/MANUAL-VERIFICATION.md). |
 | `expected_fixed.tsv` | Target behavior matrix for **Android 17+ (API 37+)** where `ExtendedSSLSession.getStatusResponses()` is public API (TLS 1.2 + TLS 1.3 enabled). |
 | `expected_fixed_api36.tsv` | Target behavior matrix for **Android 16 and below (API ≤ 36)** where `cert-lib` runs in TLS-1.2-only mode and reads stapled OCSP responses from the plaintext TLS 1.2 `CertificateStatus` message. |
 
@@ -164,3 +165,15 @@ An independent NIAP evaluation lab can reuse this harness directly without modif
 ### Interactive Mode (Manual Spot Checks)
 
 When `validator-test-app` is launched with the `openurl` intent extra (as used by `run_case.sh`, `run_resumption.sh`, and `run_matrix.sh`), its automated behavior and `NetworkWorker` log format are unchanged. When launched directly from the device launcher without `openurl`, it opens an interactive UI with target presets (including `https://localhost:9443/` for `adb reverse`), `HttpsURLConnection` / `OkHttp` selection, repeat count, document-picker import for CA (PEM/DER) and client PKCS#12 files, a debuggable-only `force_tls12_wire` toggle, and live per-request protocol/cipher/session/error output.
+
+### Scenario Servers for Manual Testing (`manual_servers.sh`)
+
+`run_case.sh` starts and stops its server for every case. For manual testing from the app UI, `manual_servers.sh` keeps one server per scenario running instead:
+
+```bash
+./tools/tls-lab-repro/manual_servers.sh start    # PKI (if missing), 13 servers on 9443-9455, adb reverse, CA/.p12 -> /sdcard/Download
+./tools/tls-lab-repro/manual_servers.sh status
+./tools/tls-lab-repro/manual_servers.sh stop     # stops servers, removes reverses and the copied files
+```
+
+Stop the manual servers before running `run_case.sh`, `run_resumption.sh` or `run_matrix.sh`, which use port 9443 themselves. The port table, the trust anchor / client certificate import steps and the expected result per port are in [docs/MANUAL-VERIFICATION.md](../../docs/MANUAL-VERIFICATION.md).

@@ -293,26 +293,47 @@ for idx, seg in enumerate(segments, 1):
 
 codes = re.findall(r'(?:OkHttp )?Response Code: (\d+)', ctext)
 fails = len(re.findall(r'Connection failed', ctext))
+req_resumptions = re.findall(
+    r'Request \d+/\d+:.*?resumed=(\S+)(?:\s+resumption=(\S+))?',
+    ctext
+)
+if len(req_resumptions) >= 2:
+    app_resumed_val = req_resumptions[1][0]
+    app_resumption_method = req_resumptions[1][1] or ""
+else:
+    app_resumed_val = "missing"
+    app_resumption_method = ""
+app_resumed_ok = (app_resumed_val == "true")
+both_resumed = any_reused and app_resumed_ok
 
 if fails > 0:
     result = "FAIL"
 elif all_found == "0" and not codes:
     result = "TIMEOUT"
-elif any_reused and len(codes) >= 2 and all(c == "200" for c in codes):
+elif both_resumed and len(codes) >= 2 and all(c == "200" for c in codes):
     result = "RESUMED"
 elif codes and all(c == "200" for c in codes):
     result = "200"
 else:
     result = "FAIL"
 
-detail = f"codes={','.join(codes) if codes else 'none'} fails={fails}"
+app_resumed_desc = (
+    f"{app_resumed_val}({app_resumption_method})"
+    if app_resumption_method
+    else app_resumed_val
+)
+detail = (
+    f"codes={','.join(codes) if codes else 'none'} fails={fails} "
+    f"server_reused={'yes' if any_reused else 'no'} app_resumed={app_resumed_desc}"
+)
 if hidden_denied > 0:
     result = "HIDDENAPI_DENIED"
     detail = f"hiddenapi denied ({hidden_denied}); {detail}"
 print(
     f"case={name}\ttype={rtype}\tmode={mode}\tresult={result}\t"
     f"protocol={first_proto}\tcipher={first_cipher}\tconnections={len(segments)}\t"
-    f"new_session_tickets={nst_total}\tresumed={'yes' if any_reused else 'no'}\t"
+    f"new_session_tickets={nst_total}\tresumed={'yes' if both_resumed else 'no'}\t"
+    f"server_reused={'yes' if any_reused else 'no'}\tapp_resumed={app_resumed_val}\t"
     f"hiddenapi={hidden_summary}\tdetail={detail}"
 )
 PYEOF

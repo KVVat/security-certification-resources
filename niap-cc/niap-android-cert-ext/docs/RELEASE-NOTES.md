@@ -8,7 +8,7 @@
 
 ## 1. Summary
 
-This resubmission resolves all five TLS and X.509 findings reported by the evaluation laboratory against the `2026-11-19` package (`validator-test-app` v1.0 / `cert-lib`):
+This resubmission resolves all five TLS and X.509 findings reported by the evaluation laboratory against the `2026-11-19` package (`validator-test-app` v1.0 / `cert-lib`). The numbers below are our own numbering, in the order the laboratory reported the issues (see §2):
 
 1. Unapproved TLS 1.3 cipher suite (`TLS_CHACHA20_POLY1305_SHA256`) can no longer be negotiated.
 2. Stapled OCSP responses are now unconditionally parsed and verified for revocation status, responder authorization, signature validity, and `FIA_X509_EXT.1.1` cryptographic constraints (SHA-384/SHA-512; EC P-384/P-521 or RSA ≥ 3072).
@@ -16,11 +16,13 @@ This resubmission resolves all five TLS and X.509 findings reported by the evalu
 4. Mutual TLS (client-certificate authentication) is supported in `NiapCertHelper` and `validator-test-app`.
 5. TLS session resumption is enabled via cached `SSLContext` reuse and testable in `validator-test-app`.
 
-All app-level code uses **public Android SDK APIs only** (zero non-SDK / hidden platform API dependencies) and has been verified on stock-policy Android 17 (API 37) and Android 16 (API 36) devices with `26/26` matrix pass and `0` hidden-API denials on both.
+All app-level code uses **public Android SDK APIs only** (zero non-SDK / hidden platform API dependencies) and has been verified on stock-policy Android 17 (API 37) and Android 16 (API 36) devices with `26/26` matrix pass and `0` hidden-API denials on both. The packaged apps log no hidden-API access at all; the last two, which came from the AndroidX AppCompat library in `validator-test-app`, were removed in r5. r6 adds Android KeyChain client certificates to `validator-test-app` and makes small `cert-lib` cleanups that do not change TLS or X.509 behavior (§4).
 
 ---
 
 ## 2. Lab Findings, Fixes, and Verification Evidence
+
+The finding numbers 1–5 are our own numbering, not identifiers assigned by the laboratory. They follow the order in which the evaluation laboratory reported the issues against the `2026-11-19` submission. [MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) uses the same numbers and maps each finding to its manual checks.
 
 | Lab Finding (`2026-11-19`) | Root Cause & Fix | Verification Evidence (`http` & `okhttp3`) |
 |---|---|---|
@@ -63,6 +65,12 @@ Stock-policy Android 16 (API 36) devices do not expose `javax.net.ssl.ExtendedSS
 * **`validator-test-app` testability & build identity**:
   * Added `client_p12_b64`, `client_p12_pass`, `repeat`, and debuggable-only `force_tls12_wire` intent extras.
   * Added `versionName = "1.1.0"` (`versionCode = 2`), `BuildConfig.BUILD_TIME`, and `BuildConfig.GIT_SHA`, logged (`I/TestApp : Build: ...`) and displayed on launch.
+  * Added an interactive UI when launched without `openurl` (target presets, `HttpsURLConnection` / `OkHttp`, repeat count, trust anchor and client PKCS#12 import through the system document picker, per-request protocol / cipher suite / session ID / `resumed` output).
+  * The `resumed` flag is derived from the handshake on the wire (test app only; `cert-lib` is unchanged): TLS 1.3 resumption is reported when the server accepts the pre-shared key (`pre_shared_key` in the ServerHello), TLS 1.2 resumption when the server echoes the client's session ID. Earlier builds compared `SSLSession.getId()` values, which are empty for TLS 1.3 sessions (RFC 8446), so TLS 1.3 PSK resumption on Android 17 was displayed as `resumed=false` although it took place.
+  * No longer depends on AndroidX AppCompat: `MainActivity` is an `androidx.activity.ComponentActivity` with the platform `Theme.Material`. AppCompat 1.6.1 reflected on two non-SDK `View` methods (`View.computeFitSystemWindows`, `ViewGroup.makeOptionalFitsSystemWindows`; greylisted, access allowed). None of the three packaged apps (`validator-test-app`, `cert-manager`, `cert-test-app`) now logs any hidden-API access.
+  * Accepts a client certificate from Android KeyChain for mutual authentication (r6): **Choose from KeyChain** in the interactive UI (`KeyChain.choosePrivateKeyAlias`) and the `client_keychain_alias` intent extra. PKCS#12 and KeyChain are mutually exclusive. An alias that is not installed or not granted to the app fails with an explicit error.
+* **`cert-lib` cleanups (r6, no change to TLS or X.509 behavior)**: `NiapCertValidator.checkCertPath()`, an unused public method that performed PKIX online revocation checking (OCSP/CRL fetching), is now private. The per-validation debug log `DEBUG checkFieldEnforcement` was removed. The `requireExtendedMasterSecret` parameter of `NiapCertManager.getSslSocketFactory(...)` is documented as an interoperability-testing switch that must stay `true` in the evaluated configuration (KDoc, [AGD §1.3](AGD-TLS-guidance.md), `README.md`).
+* **Manual verification tooling**: `tools/tls-lab-repro/manual_servers.sh` keeps one OpenSSL server per scenario running on ports 9443–9455 (with `adb reverse` and the test CA / client PKCS#12 copied to the device) for manual testing from the app UI; [docs/MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) gives the step-by-step evaluator procedure and the expected result per case.
 * **Documentation**: Updated `README.md`, added evaluated-configuration guidance in `docs/AGD-TLS-guidance.md`, and added the reusable host harness in `tools/tls-lab-repro/`.
 
 ---
@@ -77,6 +85,9 @@ All device tests were run under **stock hidden-API policy** (`hidden_api_policy 
 | **Android 17 (API 37) forced TLS 1.2 wire-capture** | Same Pixel 8 (`shiba`) with debuggable-only `force_tls12_wire=true` (`api36` profile) + default-mode sanity check | **26 / 26 PASS** (+ 2 / 2 default TLS 1.3 sanity PASS); **6 / 6 resumption PASS**; **0** hidden-API denials / **0** `niap` warnings |
 | **Android 16 (API 36) device matrix** | Pixel (`stallion`), `google/stallion/stallion:Baklava/BP2A.250805.062/eng.wkouki:userdebug/dev-keys`, auto-selected `api36` profile (automatic TLS 1.2 pinning + `CertificateStatus` wire capture, no test flags) | **26 / 26 PASS**; **6 / 6 resumption PASS** (TLS 1.2 ticket & SID); **0** hidden-API denials / **0** `niap` warnings |
 | **Automated static & unit checks** | `tools/check-no-hidden-api.sh`, Android Lint (`PrivateApi` checks), `:cert-lib:testDebugUnitTest` | **PASS** (0 hidden-API violations, 0 lint errors, all JVM unit tests pass) |
+| **r4: wire-based `resumed` flag, manual guide (Android 17)** | Pixel 8 (`shiba`), same Android 17 build; `validator-test-app` with handshake-based resumption detection (`cert-lib` unchanged) | API 37 matrix **26 / 26 PASS**; forced TLS 1.2 wire-capture matrix (`force_tls12_wire=true`, `api36` profile) **26 / 26 PASS**; resumption **12 / 12 RESUMED** with app `resumed=true` (`resumption=psk` for TLS 1.3, `resumption=session_id` for TLS 1.2 tickets / session IDs, both client stacks); all 18 checks of [MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) (plus `OkHttp` variants) match the documented results; **0** hidden-API denials. The Android 16 code path was exercised on this device through the test-only `force_tls12_wire` switch; the Android 16 device run above predates r4 (the r4 change is limited to the test app's display of resumption). |
+| **r5: `validator-test-app` without AppCompat (Android 17)** | Same Pixel 8 (`shiba`); `MainActivity` as `ComponentActivity` with the platform theme | API 37 matrix **26 / 26 PASS**; TLS 1.3 resumption **RESUMED** (app `resumed=true`, `resumption=psk`); interactive UI renders; **0** `Accessing hidden` and **0** `denied` lines for `validator-test-app`, `cert-manager` and `cert-test-app` |
+| **r6: KeyChain client certificates in `validator-test-app`, `cert-lib` cleanups (Android 17)** | Same Pixel 8 (`shiba`), same Android 17 build | API 37 matrix **26 / 26 PASS**; forced TLS 1.2 wire-capture matrix (`force_tls12_wire=true`, `api36` profile) **26 / 26 PASS**; resumption **RESUMED** in both matrices (app `resumed=true`, `resumption=psk` for TLS 1.3, `resumption=session_id` for TLS 1.2); mTLS with a KeyChain client certificate (**Choose from KeyChain** in the UI, and `client_keychain_alias` with `http` and `okhttp3`) → HTTP 200, and the server log shows the client chain was verified (`depth=1 CN=NIAP Lab Repro Client CA`, `depth=0 CN=niap-test-client`); no client certificate → `TLSV1_ALERT_CERTIFICATE_REQUIRED`; unknown alias → explicit `IllegalStateException`; **0** `Accessing hidden` and **0** `denied` lines. The Android 16 code path was exercised on this device through `force_tls12_wire`; the Android 16 device was not re-run for r6. |
 
 ---
 
@@ -99,6 +110,7 @@ All device tests were run under **stock hidden-API policy** (`hidden_api_policy 
 | `ca_b64` | `String` (base64) | *(none)* | Custom trust anchor (DER or PEM) |
 | `client_p12_b64` | `String` (base64) | *(none)* | PKCS#12 client certificate + key for mTLS |
 | `client_p12_pass` | `String` | `changeit` | Password for `client_p12_b64` |
+| `client_keychain_alias` | `String` | *(none)* | Alias of a KeyChain client certificate for mTLS (r6). The app must have been granted access once through **Choose from KeyChain**. |
 | `repeat` | `Int` / `String` | `1` | Sequential fresh-connection requests sharing one session cache |
 | `force_tls12_wire` | `Boolean` | `false` | **Debuggable test-only hook** (not part of evaluated configuration; throws `IllegalStateException` in release builds) to force the API ≤ 36 TLS 1.2 wire-capture OCSP path on API 37+ |
 
@@ -120,3 +132,7 @@ EXTRA_EXTRAS="-e force_tls12_wire true" EXPECTED=api36 ./tools/tls-lab-repro/run
 ```
 
 See [tools/tls-lab-repro/README.md](../tools/tls-lab-repro/README.md) and [docs/AGD-TLS-guidance.md](AGD-TLS-guidance.md) for single-case (`run_case.sh`), resumption (`run_resumption.sh`), and direct `adb shell am start` examples.
+
+### 7.3 Manual Verification (App UI or One Intent per Case)
+
+[docs/MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md) describes how to start the bundled scenario servers (`./tools/tls-lab-repro/manual_servers.sh start`), how to prepare, transfer and import the trust anchor and the client PKCS#12, the expected result of each of the 18 checks on Android 17 (with the Android 16 differences), and the equivalent one-line `adb shell am start` command for each check.

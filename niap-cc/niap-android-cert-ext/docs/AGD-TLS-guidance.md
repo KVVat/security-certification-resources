@@ -43,6 +43,7 @@ In the evaluated configuration, the following settings are **required**:
 3. **Do NOT disable hostname verification** (e.g. `hostnameVerifier { _, _ -> true }`).
 4. **Do NOT add non-approved cipher suites to `<allowed-cipher-suites>`**: Any cipher suite name outside `NiapTlsPolicy.APPROVED_SUITES` causes `NiapCertHelper.fromConfig()` to throw `IllegalArgumentException` at startup.
 5. **Do NOT replace the `SSLSocketFactory` or `X509TrustManager` configured by `NiapCertHelper`** with platform defaults.
+6. **Do NOT pass `requireExtendedMasterSecret = false` to `NiapCertManager.getSslSocketFactory(...)`**: the parameter exists only for interoperability tests against TLS 1.2 servers that do not support Extended Master Secret. Setting it to `false` removes the EMS requirement for TLS 1.2 and is outside the evaluated configuration.
 
 ---
 
@@ -130,7 +131,7 @@ To guarantee that no unapproved TLS 1.3 suite can be negotiated:
 `cert-lib` supports mutual TLS (mTLS) through two equivalent paths, both of which enforce the full NIAP TLS policy (cipher allowlist, protocol pinning, EMS, X.509 validation, and hard-fail OCSP stapling):
 
 ### 4.1 Application-Provided `X509KeyManager`
-Load the client credential (for example from a PKCS#12 keystore or Android KeyStore) into a standard `X509KeyManager` and pass it to `NiapCertHelper`:
+Load the client credential (for example from a PKCS#12 keystore, Android KeyStore, or Android KeyChain via `KeyChain.choosePrivateKeyAlias()`, `KeyChain.getPrivateKey()` and `KeyChain.getCertificateChain()`) into a standard `X509KeyManager` and pass it to `NiapCertHelper`:
 
 ```kotlin
 val helper = NiapCertHelper.getInstance(context)
@@ -236,8 +237,10 @@ Override the profile explicitly with `EXPECTED=api36`, `EXPECTED=api37`, or `EXP
 An evaluator can also run manual spot checks directly from the device UI by launching `validator-test-app` from the app drawer (without an `openurl` intent extra):
 1. Verify the header at the top of the screen: it displays the installed build identifier (`versionName`, flavor, git SHA, build time), Android SDK level, and `cert-lib`'s runtime OCSP staple capability (TLS 1.2 + TLS 1.3 vs. TLS 1.2 only).
 2. Select a target preset (such as `https://localhost:9443/` after `adb reverse tcp:9443 tcp:9443`, `https://localhost:8443/.well-known/est/cacerts`, `https://localhost:8081/protected/`, or a public example) or type a custom HTTPS URL. Note that public servers are only expected to succeed if they meet the NIAP profile and staple a compliant OCSP response.
-3. Choose the client stack (`HttpsURLConnection` or `OkHttp`), set the repeat count (e.g. `2` to observe session resumption), and optionally import a test CA certificate (PEM/DER) and/or a client PKCS#12 keystore (with password) via the system document picker. In debuggable builds only, a checkbox is also available for the test-only TLS 1.2 wire-capture override.
-4. Tap **Run Test** to execute the requests and inspect the per-request HTTP status code or exact TLS/X.509/OCSP error message, negotiated protocol, cipher suite, session ID, and `resumed` flag.
+3. Choose the client stack (`HttpsURLConnection` or `OkHttp`), set the repeat count (e.g. `2` to observe session resumption), and optionally import a test CA certificate (PEM/DER) and/or a client PKCS#12 keystore (with password) via the system document picker, or pick a client certificate already installed in Android KeyChain (**Choose from KeyChain**). In debuggable builds only, a checkbox is also available for the test-only TLS 1.2 wire-capture override.
+4. Tap **Run Test** to execute the requests and inspect the per-request HTTP status code or exact TLS/X.509/OCSP error message, negotiated protocol, cipher suite, session ID, and `resumed` flag (derived from the handshake on the wire: `pre_shared_key` accepted in the TLS 1.3 ServerHello, or the client's session ID echoed in the TLS 1.2 ServerHello).
+
+The step-by-step evaluator procedure — bundled scenario servers on ports 9443–9455 (`tools/tls-lab-repro/manual_servers.sh start|status|stop`), how to obtain, transfer and import the trust anchor (one PEM/DER certificate per file; user-installed CAs are not trusted) and the client PKCS#12, the expected result per case on Android 17 and Android 16, and the equivalent Intent commands — is in [MANUAL-VERIFICATION.md](MANUAL-VERIFICATION.md).
 
 #### Direct `adb` & Single-Case Harness Testing
 To exercise individual scenarios directly via `validator-test-app` (automation mode is triggered whenever `openurl` is passed):

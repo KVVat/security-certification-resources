@@ -3,6 +3,7 @@
 A comprehensive Android security framework and service designed to enforce strict **NIAP (National Information Assurance Partnership)** Common Criteria requirements for TLS transport security, X.509 certificate validation, and secure certificate lifecycle management.
 
 For formal evaluated-configuration guidance (AGD), see [docs/AGD-TLS-guidance.md](docs/AGD-TLS-guidance.md).
+For step-by-step manual verification on a device (test servers, trust anchor / client certificate import, expected result per case), see [docs/MANUAL-VERIFICATION.md](docs/MANUAL-VERIFICATION.md).
 
 ---
 
@@ -36,7 +37,8 @@ niap-android-cert-ext/
 │   ├── tls-lab-repro/    # Host-side OpenSSL + adb TLS/OCSP/mTLS/resumption test harness
 │   └── package-submission.sh # Reproducible NIAP submission packaging script
 └── docs/
-    └── AGD-TLS-guidance.md   # Administrator / Developer Guidance (AGD) for evaluated TLS use
+    ├── AGD-TLS-guidance.md   # Administrator / Developer Guidance (AGD) for evaluated TLS use
+    └── MANUAL-VERIFICATION.md # Step-by-step manual verification guide for the evaluation lab
 ```
 
 ### 1. Core Validation & TLS Enforcement (`cert-lib`)
@@ -110,7 +112,7 @@ Because TLS 1.3 encrypts the server certificate and `status_request` extensions,
 
 ### Mutual TLS (Client Certificate Authentication)
 * **Direct `X509KeyManager` Support**: Pass an `X509KeyManager` to the `NiapCertHelper` overloads (`openConnection`, `createSSLSocketFactory`, or `configureOkHttp`).
-* **Hardware-Backed Service Credentials**: Use `NiapCertManager.getSslSocketFactory(alias, trustedCaPem, requireExtendedMasterSecret)` (or pass `certManager.getKeyManager(alias)` to `NiapCertHelper`) for keys held by `cert-manager`. Both paths enforce the full NIAP TLS, cipher, EMS, and OCSP stapling policy.
+* **Hardware-Backed Service Credentials**: Use `NiapCertManager.getSslSocketFactory(alias, trustedCaPem, requireExtendedMasterSecret)` (or pass `certManager.getKeyManager(alias)` to `NiapCertHelper`) for keys held by `cert-manager`. Both paths enforce the full NIAP TLS, cipher, EMS, and OCSP stapling policy. Keep `requireExtendedMasterSecret = true` (the default): `false` removes the EMS requirement for TLS 1.2, is outside the evaluated configuration, and exists only for interoperability tests against TLS 1.2 servers without EMS.
 * **Deprecation**: `NiapCertManager.getSslContext()` is `@Deprecated` because a raw `SSLContext` cannot enforce socket-level cipher allowlists, protocol pinning, or EMS.
 
 ### TLS Session Resumption
@@ -316,8 +318,10 @@ if (certManager.hasEnrollment("my_secure_identity")) {
 Launching `validator-test-app` from the device launcher (without the `openurl` intent extra) opens an interactive screen for manual evaluation without crafting `adb` commands:
 * **Header**: displays the build identifier, device Android SDK level, and `cert-lib`'s runtime stapled-OCSP capability (TLS 1.2 + TLS 1.3 when the public `ExtendedSSLSession.getStatusResponses()` API is available, or TLS 1.2 only with wire capture on API ≤ 36).
 * **Target selection**: choose from presets — local reproduction server (`https://localhost:9443/`, requires `adb reverse tcp:9443 tcp:9443`), local EST server (`https://localhost:8443/.well-known/est/cacerts`), local mTLS endpoint (`https://localhost:8081/protected/`), and public examples (`csrc.nist.gov`, `www.whitehouse.gov`, `www.google.com`, `www.wikipedia.org`, `example.com`) — or enter any custom HTTPS URL. Public examples are only expected to succeed if the server satisfies the NIAP TLS/X.509 profile and staples a compliant OCSP response.
-* **Client options & credentials**: switch between `HttpsURLConnection` and `OkHttp`, set a repeat count (e.g., `2` for session resumption), optionally import a custom CA (PEM/DER) or client PKCS#12 keystore (with password) via the system document picker into app-private storage, and (in debuggable builds only) toggle the test-only TLS 1.2 wire-capture hook.
-* **Results**: displays per-request HTTP status code (or exact TLS/X.509/OCSP error message), negotiated protocol, cipher suite, session ID, and `resumed` flag.
+* **Client options & credentials**: switch between `HttpsURLConnection` and `OkHttp`, set a repeat count (e.g., `2` for session resumption), optionally import a custom CA (PEM/DER) or client PKCS#12 keystore (with password) via the system document picker into app-private storage, or pick a client certificate already installed in Android KeyChain (**Choose from KeyChain**), and (in debuggable builds only) toggle the test-only TLS 1.2 wire-capture hook.
+* **Results**: displays per-request HTTP status code (or exact TLS/X.509/OCSP error message), negotiated protocol, cipher suite, session ID, and `resumed` flag. The `resumed` flag is derived from the handshake on the wire: TLS 1.3 resumption is reported when the server accepts the pre-shared key (`pre_shared_key` in the ServerHello; TLS 1.3 sessions have no session ID), TLS 1.2 resumption when the server echoes the client's session ID.
+
+The complete manual procedure — starting the bundled scenario servers (`tools/tls-lab-repro/manual_servers.sh`), preparing and importing the trust anchor and client PKCS#12, the expected result for every case on Android 17 and Android 16, and the equivalent one-line Intent commands — is in [docs/MANUAL-VERIFICATION.md](docs/MANUAL-VERIFICATION.md).
 
 ### Supported Intent Extras (`com.example.niap.cert.ext.testapp/.MainActivity`)
 
@@ -328,6 +332,7 @@ Launching `validator-test-app` from the device launcher (without the `openurl` i
 | `ca_b64` | `String` (base64) | *(optional)* | Base64-encoded X.509 trust anchor certificate. |
 | `client_p12_b64` | `String` (base64) | *(optional)* | Base64-encoded PKCS#12 keystore containing a client certificate and private key for mTLS. |
 | `client_p12_pass` | `String` | `changeit` | Password for the `client_p12_b64` PKCS#12 keystore. |
+| `client_keychain_alias` | `String` | *(optional)* | Alias of a client certificate in Android KeyChain to use for mTLS instead of a PKCS#12 keystore. The app must already have access to the alias (granted once through **Choose from KeyChain** in the interactive UI). |
 | `repeat` | `Int` (`N`) | `1` | Sends `N` sequential requests on fresh connections sharing one session cache; logs a per-request line with protocol, cipher, session ID, and `resumed=`. |
 
 ### Example `adb` Invocations

@@ -270,6 +270,14 @@
                 android:text="@string/btn_import_p12" />
 
             <Button
+                android:id="@+id/chooseKeyChainButton"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:layout_weight="1"
+                android:text="@string/btn_choose_keychain" />
+
+            <Button
                 android:id="@+id/clearP12Button"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"

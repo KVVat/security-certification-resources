@@ -233,6 +233,11 @@ class NiapCertManager(private val context: Context) {
      * Returns an [javax.net.ssl.SSLSocketFactory] backed by [com.android.niap.cert.validator.NiapCertHelper]
      * using the enrolled client certificate ([getKeyManager]) and enforcing the full NIAP TLS policy
      * (certificate/revocation validation, cipher suite allowlist, protocol versions, and EMS).
+     *
+     * **Caution – [requireExtendedMasterSecret]:** keep the default `true`. Passing `false` stops the
+     * factory from requiring the Extended Master Secret extension (RFC 7627) on TLS 1.2 connections.
+     * That is outside the evaluated configuration and weakens the TLS 1.2 handshake; it exists only for
+     * interoperability tests against TLS 1.2 servers that do not support EMS. It has no effect on TLS 1.3.
      */
     fun getSslSocketFactory(
         alias: String,

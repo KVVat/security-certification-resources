@@ -16,12 +16,16 @@
 
 package com.example.niap.cert.ext.testapp
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.security.KeyPairGenerator
 import java.security.cert.CertificateException
+import java.security.cert.X509Certificate
 import javax.net.ssl.SSLHandshakeException
 
 class ValidatorTestConfigTest {
@@ -120,6 +124,74 @@ class ValidatorTestConfigTest {
         assertNull(data.getString(ValidatorTestConfig.KEY_CLIENT_P12_B64))
         assertEquals("/data/user/0/pkg/files/imported_client.p12", data.getString(ValidatorTestConfig.KEY_CLIENT_P12_PATH))
         assertEquals("changeit", data.getString(ValidatorTestConfig.KEY_CLIENT_P12_PASS))
+        assertNull(data.getString(ValidatorTestConfig.KEY_CLIENT_KEYCHAIN_ALIAS))
+    }
+
+    @Test
+    fun buildWorkDataWithKeyChainAliasOmitsPkcs12Keys() {
+        val data = ValidatorTestConfig.buildWorkData(
+            TestRequestConfig(
+                url = "https://localhost:9448/",
+                type = "okhttp3",
+                clientP12B64 = "UDEy",
+                clientP12Path = "/data/user/0/pkg/files/imported_client.p12",
+                clientKeyChainAlias = "  niap-client-alias  "
+            )
+        )
+
+        assertEquals("niap-client-alias", data.getString(ValidatorTestConfig.KEY_CLIENT_KEYCHAIN_ALIAS))
+        assertNull(data.getString(ValidatorTestConfig.KEY_CLIENT_P12_B64))
+        assertNull(data.getString(ValidatorTestConfig.KEY_CLIENT_P12_PATH))
+        assertNull(data.getString(ValidatorTestConfig.KEY_CLIENT_P12_PASS))
+    }
+
+    @Test
+    fun clientCredentialStateEnforcesMutualExclusivity() {
+        val initial = ClientCredentialState()
+        assertFalse(initial.hasCredential)
+
+        val withP12 = initial.withPkcs12("/app/files/client.p12", "niap-lab-client.p12")
+        assertTrue(withP12.hasCredential)
+        assertEquals("/app/files/client.p12", withP12.p12Path)
+        assertEquals("niap-lab-client.p12", withP12.p12Name)
+        assertNull(withP12.keyChainAlias)
+
+        val switchedToKeyChain = withP12.withKeyChainAlias("niap-keychain-client")
+        assertTrue(switchedToKeyChain.hasCredential)
+        assertEquals("niap-keychain-client", switchedToKeyChain.keyChainAlias)
+        assertNull(switchedToKeyChain.p12Path)
+        assertNull(switchedToKeyChain.p12Name)
+
+        val switchedBackToP12 = switchedToKeyChain.withPkcs12("/app/files/other.p12", "other.p12")
+        assertTrue(switchedBackToP12.hasCredential)
+        assertEquals("/app/files/other.p12", switchedBackToP12.p12Path)
+        assertNull(switchedBackToP12.keyChainAlias)
+
+        val cleared = switchedToKeyChain.cleared()
+        assertFalse(cleared.hasCredential)
+        assertNull(cleared.p12Path)
+        assertNull(cleared.p12Name)
+        assertNull(cleared.keyChainAlias)
+    }
+
+    @Test
+    fun keyChainX509KeyManagerReturnsConfiguredAliasKeyAndChain() {
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(256)
+        val privateKey = kpg.generateKeyPair().private
+        val emptyChain = emptyArray<X509Certificate>()
+
+        val km = KeyChainX509KeyManager("client-alias", privateKey, emptyChain)
+        assertArrayEquals(arrayOf("client-alias"), km.getClientAliases("EC", null))
+        assertEquals("client-alias", km.chooseClientAlias(arrayOf("EC", "RSA"), null, null))
+        assertEquals("client-alias", km.chooseEngineClientAlias(arrayOf("EC", "RSA"), null, null))
+        assertSame(privateKey, km.getPrivateKey("client-alias"))
+        assertArrayEquals(emptyChain, km.getCertificateChain("client-alias"))
+        assertNull(km.getPrivateKey("other-alias"))
+        assertNull(km.getCertificateChain("other-alias"))
+        assertNull(km.getServerAliases("EC", null))
+        assertNull(km.chooseServerAlias("EC", null, null))
+        assertNull(km.chooseEngineServerAlias("EC", null, null))
     }
 
     @Test
@@ -158,20 +230,54 @@ class ValidatorTestConfigTest {
     }
 
     @Test
-    fun formatUiRequestSummaryIncludesAllFields() {
-        val line = ValidatorTestConfig.formatUiRequestSummary(
+    fun formatUiRequestSummaryIncludesAllFieldsAndResumptionModes() {
+        val tls13Resumed = ValidatorTestConfig.formatUiRequestSummary(
+            index = 2,
+            total = 2,
+            responseCode = 200,
+            protocol = "TLSv1.3",
+            cipher = "TLS_AES_256_GCM_SHA384",
+            sessionIdHex = "",
+            resumption = ResumptionResult(ResumptionStatus.RESUMED, ResumptionMethod.PSK)
+        )
+        assertTrue(tls13Resumed.contains("[2/2] HTTP 200"))
+        assertTrue(tls13Resumed.contains("protocol=TLSv1.3"))
+        assertTrue(tls13Resumed.contains("cipher=TLS_AES_256_GCM_SHA384"))
+        assertTrue(tls13Resumed.contains("sessionId=(none)"))
+        assertTrue(tls13Resumed.contains("resumed=true (TLS 1.3 PSK)"))
+
+        val tls12Resumed = ValidatorTestConfig.formatUiRequestSummary(
             index = 2,
             total = 2,
             responseCode = 200,
             protocol = "TLSv1.2",
             cipher = "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
             sessionIdHex = "aabbcc",
-            resumed = true
+            resumption = ResumptionResult(ResumptionStatus.RESUMED, ResumptionMethod.SESSION_ID)
         )
-        assertTrue(line.contains("[2/2] HTTP 200"))
-        assertTrue(line.contains("protocol=TLSv1.2"))
-        assertTrue(line.contains("cipher=TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384"))
-        assertTrue(line.contains("sessionId=aabbcc"))
-        assertTrue(line.contains("resumed=true"))
+        assertTrue(tls12Resumed.contains("sessionId=aabbcc"))
+        assertTrue(tls12Resumed.contains("resumed=true (TLS 1.2 session ID)"))
+
+        val notResumed = ValidatorTestConfig.formatUiRequestSummary(
+            index = 1,
+            total = 2,
+            responseCode = 200,
+            protocol = "TLSv1.3",
+            cipher = "TLS_AES_128_GCM_SHA256",
+            sessionIdHex = "",
+            resumption = ResumptionResult(ResumptionStatus.NOT_RESUMED, ResumptionMethod.NONE)
+        )
+        assertTrue(notResumed.contains("resumed=false"))
+
+        val unknown = ValidatorTestConfig.formatUiRequestSummary(
+            index = 1,
+            total = 1,
+            responseCode = 200,
+            protocol = "TLSv1.3",
+            cipher = "TLS_AES_128_GCM_SHA256",
+            sessionIdHex = "",
+            resumption = ResumptionResult(ResumptionStatus.UNKNOWN, ResumptionMethod.UNKNOWN)
+        )
+        assertTrue(unknown.contains("resumed=unknown"))
     }
 }

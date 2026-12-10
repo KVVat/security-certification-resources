@@ -24,6 +24,23 @@ data class TargetPreset(
     val note: String
 )
 
+data class ClientCredentialState(
+    val p12Path: String? = null,
+    val p12Name: String? = null,
+    val keyChainAlias: String? = null
+) {
+    val hasCredential: Boolean
+        get() = !p12Path.isNullOrEmpty() || !keyChainAlias.isNullOrEmpty()
+
+    fun withPkcs12(path: String, displayName: String): ClientCredentialState =
+        ClientCredentialState(p12Path = path, p12Name = displayName, keyChainAlias = null)
+
+    fun withKeyChainAlias(alias: String): ClientCredentialState =
+        ClientCredentialState(p12Path = null, p12Name = null, keyChainAlias = alias)
+
+    fun cleared(): ClientCredentialState = ClientCredentialState()
+}
+
 data class TestRequestConfig(
     val url: String,
     val type: String = TYPE_HTTP,
@@ -33,7 +50,8 @@ data class TestRequestConfig(
     val caPath: String? = null,
     val clientP12B64: String? = null,
     val clientP12Path: String? = null,
-    val clientP12Pass: String = DEFAULT_P12_PASSWORD
+    val clientP12Pass: String = DEFAULT_P12_PASSWORD,
+    val clientKeyChainAlias: String? = null
 ) {
     companion object {
         const val TYPE_HTTP = "http"
@@ -54,6 +72,7 @@ object ValidatorTestConfig {
     const val KEY_CLIENT_P12_B64 = "client_p12_b64"
     const val KEY_CLIENT_P12_PATH = "client_p12_path"
     const val KEY_CLIENT_P12_PASS = "client_p12_pass"
+    const val KEY_CLIENT_KEYCHAIN_ALIAS = "client_keychain_alias"
 
     const val KEY_ERROR = "error"
     const val KEY_RESULTS = "results"
@@ -138,7 +157,9 @@ object ValidatorTestConfig {
             builder.putString(KEY_CA_PATH, config.caPath)
         }
 
-        if (!config.clientP12B64.isNullOrEmpty()) {
+        if (!config.clientKeyChainAlias.isNullOrBlank()) {
+            builder.putString(KEY_CLIENT_KEYCHAIN_ALIAS, config.clientKeyChainAlias.trim())
+        } else if (!config.clientP12B64.isNullOrEmpty()) {
             builder.putString(KEY_CLIENT_P12_B64, config.clientP12B64)
             builder.putString(KEY_CLIENT_P12_PASS, config.clientP12Pass)
         } else if (!config.clientP12Path.isNullOrEmpty()) {
@@ -172,14 +193,23 @@ object ValidatorTestConfig {
         protocol: String,
         cipher: String,
         sessionIdHex: String,
-        resumed: Boolean
+        resumption: ResumptionResult
     ): String {
         val sid = sessionIdHex.ifEmpty { "(none)" }
+        val resumedDisplay = when (resumption.status) {
+            ResumptionStatus.RESUMED -> when (resumption.method) {
+                ResumptionMethod.PSK -> "true (TLS 1.3 PSK)"
+                ResumptionMethod.SESSION_ID -> "true (TLS 1.2 session ID)"
+                else -> "true"
+            }
+            ResumptionStatus.NOT_RESUMED -> "false"
+            ResumptionStatus.UNKNOWN -> "unknown"
+        }
         return "[$index/$total] HTTP $responseCode\n" +
             "  protocol=$protocol\n" +
             "  cipher=$cipher\n" +
             "  sessionId=$sid\n" +
-            "  resumed=$resumed"
+            "  resumed=$resumedDisplay"
     }
 
     fun formatExceptionMessage(error: Throwable): String {

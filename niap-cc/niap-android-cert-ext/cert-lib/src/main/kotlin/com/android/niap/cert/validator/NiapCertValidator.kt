@@ -163,9 +163,6 @@ class NiapCertValidator(
 
     private fun checkFieldEnforcement(chain: Array<out X509Certificate>) {
         val leafCert = chain[0]
-        runCatching {
-            android.util.Log.d("NiapCertValidator", "DEBUG checkFieldEnforcement: enforceEku=$enforceEku eku=${leafCert.extendedKeyUsage}")
-        }
         
         // 1. Extended Key Usage (EKU) Check
         // Required by FIA_X509_EXT.1.1 or related evaluation activities in MDFPP.
@@ -209,7 +206,12 @@ class NiapCertValidator(
         // where the TLS handshake SSLSession (and its stapled status_request responses) is available.
     }
 
-    fun checkCertPath(chain: Array<out X509Certificate>) {
+    /**
+     * Legacy online PKIX path check (enables online OCSP/CRL fetching through the default
+     * [PKIXRevocationChecker]). It is not used: revocation is checked only through the stapled
+     * OCSP response in [NiapX509TrustManager]. Kept private so that it is not part of the API.
+     */
+    private fun checkCertPath(chain: Array<out X509Certificate>) {
         val leafCerts = chain.filter { !isRootCA(it) }
         if (leafCerts.isEmpty()) {
             throw CertificateException("No non-root certificates found in chain")
