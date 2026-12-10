@@ -16,31 +16,32 @@
 
 package com.android.niapsec.encryption.internal.keymanagement
 
+import android.app.KeyguardManager
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
-import androidx.core.content.edit
-import com.android.niapsec.encryption.tools.CleanSecretKeySpec
-import com.android.niapsec.encryption.tools.SafeHkdf
+import com.android.niapsec.encryption.api.RawHybridEnvelopeMode
 import com.android.niapsec.encryption.internal.ZeroizingCipherDecryptInputStream
 import com.android.niapsec.encryption.internal.ZeroizingCipherEncryptOutputStream
 import com.android.niapsec.encryption.internal.clearCipherState
+import com.android.niapsec.encryption.tools.CleanSecretKeySpec
+import com.android.niapsec.encryption.tools.RawHybridDiagnostics
+import com.android.niapsec.encryption.tools.SafeHkdf
 import com.android.niapsec.encryption.tools.SecurityAuditLogger
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.StreamingAead
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.nio.ByteBuffer
 import java.nio.channels.ReadableByteChannel
 import java.nio.channels.SeekableByteChannel
 import java.nio.channels.WritableByteChannel
 import java.security.GeneralSecurityException
-import java.security.Key
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
@@ -50,35 +51,65 @@ import java.security.PublicKey
 import java.security.SecureRandom
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * [Security Component: Raw JCA Hybrid Encryption]
  * * Custom implementation using Java Cryptography Architecture (JCA) primitives.
  * * This class provides direct control over key material life-cycle and memory management.
  *
+ * ## Envelope formats
+ * The first byte after the 4-byte provider header (`EHBR`) identifies the envelope. In both
+ * envelopes the content is encrypted in the app with a random per-file AES-256 DEK using
+ * AES-256-GCM; only the wrapping of the DEK differs.
+ *
+ * | Byte | Name                | Written                                       | DEK wrapping                                                                 |
+ * |------|---------------------|-----------------------------------------------|------------------------------------------------------------------------------|
+ * | 0x02 | [FORMAT_ASYMMETRIC] | device locked / before the first unlock (both modes); also unlocked in [RawHybridEnvelopeMode.ECDH_ONLY] | AES-256-GCM under a KEK from ECDH P-521 (software ephemeral key, DE-cached public key) + HKDF-SHA-512 with a random 32-byte salt |
+ * | 0x03 | [FORMAT_SYMMETRIC]  | device unlocked; re-wrap target ([RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK] only) | AES-256-GCM by an UnlockedDeviceRequired AES-256 key inside Android Keystore |
+ *
+ * In [RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK] (default), 0x02 files are re-wrapped to 0x03
+ * after unlock by a directory sweep, by [rewrapKeyToSymmetricUdr], or on the first read. Only the
+ * DEK wrapping changes; the content ciphertext is kept. Other format bytes are rejected.
+ *
+ * Memory residue (OS layers, not fixable by the app): for 0x03 the DEK itself is sent to and
+ * returned from Keystore, so it can remain in keystore2 / the KeyMint HAL until the OS zeroizes
+ * those buffers. For 0x02, Keystore only returns the ECDH shared secret on read. After every
+ * Keystore operation that carries secret material, the library runs a residue flush (dummy
+ * operations of the same shape) to overwrite the freed buffers.
+ *
  * [Compliance Note]
  * * **FCS_STG_EXT.2 (Encrypted Key Storage):**
- * - SATISFIED: Private keys are generated and stored directly within the Android Keystore
- * (`AndroidKeyStore` provider), ensuring they are never exposed in plaintext to the application layer.
+ * - The EC P-521 key-agreement private key and the AES-256 wrapping key are generated and stored
+ * in Android Keystore and are never exported to the application.
+ *
+ * * **FCS_CKM.2/LOCKED (Key Establishment while locked):**
+ * - Data received while the device is locked is protected with ECDH P-521 (NIST SP 800-56A Rev. 3)
+ * against the DE-cached public key. The private key is not needed to encrypt.
+ *
+ * * **FCS_CKM_EXT.6 (Salt Generation):**
+ * - Each 0x02 file gets a fresh 32-byte salt from [SecureRandom] for its KEK derivation (HKDF).
  *
  * * **FCS_CKM_EXT.4 (Key Destruction):**
- * - SATISFIED: This implementation explicitly overwrites sensitive key material (DEK, Shared Secret)
- * with zeros in `finally` blocks immediately after use. This provides deterministic destruction
- * of keys in volatile memory, independent of Garbage Collection timing.
- * - SATISFIED: Persistent keys are destroyed via `KeyStore.deleteEntry()` and `SharedPreferences.Editor.clear()`.
+ * - DEKs, KEKs and shared secrets are overwritten with zeros in `finally` blocks right after use.
+ * - Persistent keys are destroyed with `KeyStore.deleteEntry()`. The cached public key is
+ * cleared from SharedPreferences ([destroy]).
  *
  * * **FDP_DAR_EXT.2 (Sensitive Data Encryption):**
- * - SATISFIED: Uses an asymmetric key scheme to allow data encryption even when the device is locked
- * and the private key is unavailable.
+ * - While locked, new data is encrypted with the asymmetric scheme (0x02). In the default mode it
+ * is re-wrapped with the symmetric scheme (0x03) after unlock, whose key can only be used while the
+ * device is unlocked (FDP_DAR_EXT.2.4).
  *
- * * **FIA_UAU_EXT.1 (Authentication for Cryptographic Operation):**
- * - SATISFIED: Enforces user authentication policies at the OS level by configuring
- * `KeyGenParameterSpec.Builder.setUnlockedDeviceRequired(true)`. This ensures that decryption
- * operations fail if the device is not unlocked.
+ * * **FIA_UAU_EXT.1 / UnlockedDeviceRequired:**
+ * - The AES wrapping key always has `setUnlockedDeviceRequired(true)`. The EC master key uses the
+ * `unlockedDeviceRequired` constructor flag (default `true` in EncryptionManager).
  */
 class RawHybridKeyProvider(
     private val context: Context,
@@ -86,11 +117,15 @@ class RawHybridKeyProvider(
     _unlockedDeviceRequired: Boolean,
     private val keysetPrefName: String,
     private val lockStatePollCount: Int = 5,
-    private val lockStatePollIntervalMs: Long = 100
+    private val lockStatePollIntervalMs: Long = 100,
+    private val envelopeMode: RawHybridEnvelopeMode = RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK
 ) : KeyProvider {
 
     private val masterKeyAlias = masterKeyUri.removePrefix("android-keystore://")
-    private val symmetricMasterKeyAlias = "${masterKeyAlias}_symmetric"
+
+    /** AES-256-GCM key that wraps 0x03 DEKs inside Keystore (always UnlockedDeviceRequired). */
+    private val symmetricKeyAlias = "${masterKeyAlias}_aes_udr"
+
     private val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
     val unlockedDeviceRequired: Boolean = _unlockedDeviceRequired
 
@@ -98,96 +133,84 @@ class RawHybridKeyProvider(
 
     private val prefs = storageContext.getSharedPreferences(keysetPrefName, Context.MODE_PRIVATE)
 
+    private val secureRandom = SecureRandom()
+    private val symmetricKeyLock = Any()
+
     companion object {
+        private const val TAG = "RawHybridKeyProvider"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_PUBLIC_KEY_PREF = "master_public_key"
         private const val EC_KEY_ALGORITHM = KeyProperties.KEY_ALGORITHM_EC
+        private const val EC_CURVE = "secp521r1"
         private const val KEY_AGREEMENT_ALGORITHM = "ECDH"
         private const val DEK_ALGORITHM = "AES"
         private const val DEK_WRAPPING_CIPHER = "AES/GCM/NoPadding"
         private const val DEK_SIZE_BITS = 256
+        private const val DEK_SIZE_BYTES = DEK_SIZE_BITS / 8
+        private const val KEK_SIZE_BYTES = 32
         private const val DATA_CIPHER = "AES/GCM/NoPadding"
         private const val GCM_TAG_LENGTH_BITS = 128
-        const val MAGIC_BYTE_ASYMMETRIC: Byte = 0x01 // Temporary storage while locked (current Hybrid scheme)
-        const val MAGIC_BYTE_SYMMETRIC: Byte = 0x02  // Re-encrypted after unlock (symmetric UDR scheme)
+
+        /** Size of the random per-file salt of the 0x02 KEK derivation (FCS_CKM_EXT.6). */
+        const val SALT_SIZE_BYTES = 32
+
+        // ---- Envelope format identifiers (first byte after the provider header) ----
+
+        /**
+         * Asymmetric envelope: ECDH P-521 (software ephemeral key against the DE-cached public key)
+         * + HKDF-SHA-512 with a random 32-byte salt stored in the header. Written while the device
+         * is locked or before the first unlock (and always in [RawHybridEnvelopeMode.ECDH_ONLY]).
+         */
+        const val FORMAT_ASYMMETRIC: Byte = 0x02
+
+        /**
+         * Symmetric envelope: the DEK is wrapped with AES-256-GCM by an UnlockedDeviceRequired
+         * AES-256 key inside Android Keystore. Written while unlocked and used as the re-wrap target
+         * ([RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK]).
+         */
+        const val FORMAT_SYMMETRIC: Byte = 0x03
+
+        /** HKDF "info" prefix of the 0x02 KEK derivation; the ephemeral public key follows it. */
+        private val HKDF_INFO_PREFIX_ASYMMETRIC = "RawHybrid/asym/kek".toByteArray(Charsets.US_ASCII)
+
+        /** AAD of the residue-flush dummy AES operations (never used for real data). */
+        private val AES_FLUSH_AAD = "RawHybrid/flush".toByteArray(Charsets.US_ASCII)
+
+        // Residue flush: dummy Keystore operations fanned out across Binder threads.
+        // Shape (default 6 threads x 2 rounds) comes from RawHybridDiagnostics.
+        private const val FLUSH_TIMEOUT_SECONDS = 5L
+
         val dummyPubKey: PublicKey by lazy {
             val kpg = KeyPairGenerator.getInstance("EC")
-            kpg.initialize(java.security.spec.ECGenParameterSpec("secp521r1"))
+            kpg.initialize(ECGenParameterSpec(EC_CURVE))
             kpg.generateKeyPair().public
+        }
+
+        fun isKnownFormat(format: Byte): Boolean = format == FORMAT_ASYMMETRIC || format == FORMAT_SYMMETRIC
+
+        /** Files written while the device was locked (asymmetric, public key only). */
+        fun isLockedWriteFormat(format: Byte): Boolean = format == FORMAT_ASYMMETRIC
+
+        /** Files whose wrapping key can only be used while the device is unlocked. */
+        fun isUnlockedOnlyFormat(format: Byte): Boolean = format == FORMAT_SYMMETRIC
+
+        fun formatName(format: Byte): String = when (format) {
+            FORMAT_ASYMMETRIC -> "0x02 ASYMMETRIC (ECDH P-521)"
+            FORMAT_SYMMETRIC -> "0x03 SYMMETRIC (Keystore AES-GCM)"
+            else -> "UNSUPPORTED(0x%02x)".format(format.toInt() and 0xFF)
         }
     }
 
     init {
         generateAndStoreKeyPairIfNeeded()
-        generateSymmetricEcKeyPairIfNeeded()
-        generateSymmetricMasterKeyIfNeeded()
-        generateWrappingKeyIfNeeded()
-    }
-
-    private fun getFlushIterations(): Int {
-        return context.getSharedPreferences("niap_sec_prefs", Context.MODE_PRIVATE)
-                .getInt("keystore_flush_iterations", 0)
-    }
-
-    private fun flushKeystoreIpcBuffers() {
-        val iterations = getFlushIterations()
-        if (iterations <= 0) {
-            return // Skip flush processing if the setting is 0 or less
-        }
-
-        val startTime = System.currentTimeMillis()
-        try {
-            val dummyDek = ByteArray(DEK_SIZE_BITS / 8)
-            val masterKey = keyStore.getKey(symmetricMasterKeyAlias, null) ?: return
-            val flushCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-
-            for (i in 0 until iterations) {
-                flushCipher.init(Cipher.ENCRYPT_MODE, masterKey)
-                flushCipher.doFinal(dummyDek)
+        if (envelopeMode == RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK) {
+            try {
+                getOrCreateSymmetricKey()
+            } catch (e: Exception) {
+                // For example, first use before the first unlock. Retried on the next unlocked
+                // write; until then, writes use the asymmetric format (0x02).
+                Log.w(TAG, "Symmetric wrapping key not available yet: ${e.message}")
             }
-            val elapsed = System.currentTimeMillis() - startTime
-            Log.d("RawHybridKeyProvider", "Keystore IPC flush completed: $iterations iterations took ${elapsed}ms")
-            SecurityAuditLogger.logLine("Keystore IPC flush ($iterations runs) took ${elapsed}ms")
-        } catch (e: Exception) {
-            val elapsed = System.currentTimeMillis() - startTime
-            Log.w("RawHybridKeyProvider", "Keystore IPC flush failed after ${elapsed}ms: ${e.message}")
-        }
-    }
-
-    private fun generateSymmetricMasterKeyIfNeeded() {
-        if (!keyStore.containsAlias(symmetricMasterKeyAlias)) {
-            val keyGenerator = javax.crypto.KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-            val specBuilder = KeyGenParameterSpec.Builder(
-                symmetricMasterKeyAlias,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-            
-            // MDFPP Requirement: Enforce user authentication for symmetric protection
-            specBuilder.setUnlockedDeviceRequired(unlockedDeviceRequired)
-            
-            keyGenerator.init(specBuilder.build())
-            keyGenerator.generateKey()
-        }
-    }
-
-    private fun generateWrappingKeyIfNeeded() {
-        val wrappingKeyAlias = "${masterKeyAlias}_wrapping"
-        if (!keyStore.containsAlias(wrappingKeyAlias)) {
-            val kpg = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_RSA, ANDROID_KEYSTORE)
-            val spec = KeyGenParameterSpec.Builder(
-                wrappingKeyAlias,
-                KeyProperties.PURPOSE_WRAP_KEY
-            )
-                .setKeySize(2048)
-                .setDigests(KeyProperties.DIGEST_SHA256) // Specify SHA-256 only to align with CTS
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_RSA_OAEP)
-                .setUnlockedDeviceRequired(unlockedDeviceRequired)
-                .build()
-            kpg.initialize(spec)
-            kpg.generateKeyPair()
         }
     }
 
@@ -211,7 +234,7 @@ class RawHybridKeyProvider(
                 masterKeyAlias,
                 KeyProperties.PURPOSE_AGREE_KEY
             )
-                .setAlgorithmParameterSpec(ECGenParameterSpec("secp521r1"))
+                .setAlgorithmParameterSpec(ECGenParameterSpec(EC_CURVE))
                 .setDigests(KeyProperties.DIGEST_SHA512)
                 // [FIA_UAU_EXT.1] Authentication for Cryptographic Operation
                 // * ENFORCEMENT: Configures the TSF (Android Keystore) to reject key agreement operations
@@ -227,48 +250,23 @@ class RawHybridKeyProvider(
     }
 
     /**
-     * WORKAROUND [FCS_CKM_EXT.4]: Generates a dedicated hardware-backed EC key pair for Symmetric mode
-     * to perform ECDH key agreement. This is a workaround for residual plaintext key material observed
-     * in IPC buffers when passing raw DEKs directly to Keystore2 for symmetric wrapping (caused by a
-     * Keystore2 issue and missing zeroization at the KeyMint / Binder boundary).
-     * By using ECDH, the raw DEK never leaves the application process during wrapping.
+     * Returns the AES-256-GCM key that wraps 0x03 DEKs inside Keystore and creates it on first use.
+     * It is always UnlockedDeviceRequired, so 0x03 data cannot be read while the device is locked,
+     * whatever the master key policy.
      */
-    private fun generateSymmetricEcKeyPairIfNeeded() {
-        val symmetricEcAlias = "${masterKeyAlias}_symmetric_ec"
-        if (keyStore.containsAlias(symmetricEcAlias)) {
-            val prefsKey = "${KEY_PUBLIC_KEY_PREF}_symmetric"
-            if (!prefs.contains(prefsKey)) {
-                try {
-                    val entry = keyStore.getEntry(symmetricEcAlias, null) as? KeyStore.PrivateKeyEntry
-                    entry?.certificate?.publicKey?.let { publicKey ->
-                        saveSymmetricPublicKey(publicKey)
-                    }
-                } catch (e: Exception) {
-                    // Key might be broken
-                }
-            }
-        } else {
-            val kpg = KeyPairGenerator.getInstance(EC_KEY_ALGORITHM, ANDROID_KEYSTORE)
-            val spec = KeyGenParameterSpec.Builder(
-                symmetricEcAlias,
-                KeyProperties.PURPOSE_AGREE_KEY
-            )
-                .setAlgorithmParameterSpec(ECGenParameterSpec("secp521r1"))
-                .setDigests(KeyProperties.DIGEST_SHA512)
-                .setUnlockedDeviceRequired(true) // ALWAYS UDR
+    private fun getOrCreateSymmetricKey(): SecretKey = synchronized(symmetricKeyLock) {
+        (keyStore.getKey(symmetricKeyAlias, null) as? SecretKey)?.let { return it }
+        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        keyGenerator.init(
+            KeyGenParameterSpec.Builder(symmetricKeyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                // [FDP_DAR_EXT.2.4] ALWAYS UDR: the symmetric envelope is unlocked-only.
+                .setUnlockedDeviceRequired(true)
                 .build()
-
-            kpg.initialize(spec)
-            val keyPair = kpg.generateKeyPair()
-
-            saveSymmetricPublicKey(keyPair.public)
-        }
-    }
-
-    private fun saveSymmetricPublicKey(publicKey: PublicKey) {
-        val prefsKey = "${KEY_PUBLIC_KEY_PREF}_symmetric"
-        val encodedKey = Base64.encodeToString(publicKey.encoded, Base64.NO_WRAP)
-        prefs.edit().putString(prefsKey, encodedKey).apply()
+        )
+        keyGenerator.generateKey()
     }
 
     private fun savePublicKey(publicKey: PublicKey) {
@@ -284,15 +282,6 @@ class RawHybridKeyProvider(
         return KeyFactory.getInstance(EC_KEY_ALGORITHM).generatePublic(spec)
     }
 
-    private fun loadSymmetricPublicKey(): PublicKey {
-        val prefsKey = "${KEY_PUBLIC_KEY_PREF}_symmetric"
-        val encodedKey = prefs.getString(prefsKey, null)
-            ?: throw GeneralSecurityException("Symmetric UDR public key not found in SharedPreferences.")
-        val bytes = Base64.decode(encodedKey, Base64.NO_WRAP)
-        val spec = X509EncodedKeySpec(bytes)
-        return KeyFactory.getInstance(EC_KEY_ALGORITHM).generatePublic(spec)
-    }
-
     private fun loadRecipientPrivateKey(): PrivateKey {
         val entry = keyStore.getEntry(masterKeyAlias, null)
             ?: throw GeneralSecurityException("Master key alias not found in Keystore: $masterKeyAlias")
@@ -302,48 +291,40 @@ class RawHybridKeyProvider(
         return entry.privateKey
     }
 
-    private fun loadSymmetricRecipientPrivateKey(): PrivateKey {
-        val symmetricEcAlias = "${masterKeyAlias}_symmetric_ec"
-        val entry = keyStore.getEntry(symmetricEcAlias, null)
-            ?: throw GeneralSecurityException("Symmetric UDR key alias not found in Keystore: $symmetricEcAlias")
-        if (entry !is KeyStore.PrivateKeyEntry) {
-            throw GeneralSecurityException("Keystore entry is not a private key: $symmetricEcAlias")
-        }
-        return entry.privateKey
-    }
+    private fun newSalt(): ByteArray = ByteArray(SALT_SIZE_BYTES).also { secureRandom.nextBytes(it) }
 
-    private fun hkdfDerive(ikm: ByteArray, salt: ByteArray, info: ByteArray): ByteArray {
-        return SafeHkdf.computeHkdf(ikm, salt, info, 32)
-    }
-
+    // ------------------------------------------------------------------------------------------
+    // Residue flush (WORKAROUND [FCS_CKM_EXT.4])
+    // ------------------------------------------------------------------------------------------
 
     /**
-     * Intentionally overwrites (poisons) the residual CBOR (66-byte remnants)
-     * left in the Keystore2 / Binder IPC shared buffer with dummy data.
-     * Executes concurrently across multiple threads so that the kernel Binder driver
-     * dispatches dummy ECDH operations to all active Binder worker threads and their
-     * per-thread Scudo TSD size-class caches in KeyMint HAL and Keystore2.
+     * WORKAROUND [FCS_CKM_EXT.4]: keystore2 and the KeyMint HAL do not zero the heap buffers that
+     * carry secret material (ECDH shared secrets, DEKs sent to or returned from an AES key). Right
+     * after every such operation (never deferred or batched), this runs concurrent dummy operations
+     * of the same shape. The kernel Binder driver spreads them across the worker threads of KeyMint
+     * and keystore2. Their requests and responses reuse and overwrite the freed buffers in the
+     * per-thread allocator caches. This reduces, but cannot guarantee to remove, the leftovers.
+     * Failures are only logged.
+     *
+     * [prepare] runs on each worker thread before the start signal and returns the burst operation,
+     * which performs `rounds` dummy operations and increments the counter once per completed one.
      */
-    private fun flushKeystoreBinderBuffer(keystorePrivateKey: PrivateKey) {
+    private fun runParallelResidueFlush(kind: String, prepare: (completed: AtomicInteger, rounds: Int) -> (() -> Unit)) {
+        if (!RawHybridDiagnostics.residueFlushEnabled) return
+        (if (kind == "ECDH") RawHybridDiagnostics.ecdhFlushRuns else RawHybridDiagnostics.aesFlushRuns).incrementAndGet()
+        val threads = RawHybridDiagnostics.flushParallelThreads.coerceIn(1, 16)
+        val rounds = RawHybridDiagnostics.flushRoundsPerThread.coerceIn(1, 16)
+        val startTime = System.nanoTime()
         try {
-            // Dispatch concurrent dummy ECDH agreements across parallel threads
-            // to force Binder thread-pool fan-out across all KeyMint / Keystore2 worker threads.
-            val parallelThreads = 6
-            val roundsPerThread = 2
-            val startLatch = java.util.concurrent.CountDownLatch(1)
-            val doneLatch = java.util.concurrent.CountDownLatch(parallelThreads)
-
-            for (t in 0 until parallelThreads) {
+            val completed = AtomicInteger(0)
+            val startLatch = CountDownLatch(1)
+            val doneLatch = CountDownLatch(threads)
+            repeat(threads) {
                 Thread {
                     try {
-                        val dummyAgreement = KeyAgreement.getInstance("ECDH", "AndroidKeyStore")
+                        val burst = prepare(completed, rounds)
                         startLatch.await()
-                        for (r in 0 until roundsPerThread) {
-                            dummyAgreement.init(keystorePrivateKey)
-                            dummyAgreement.doPhase(dummyPubKey, true)
-                            val dummySecret = dummyAgreement.generateSecret()
-                            dummySecret?.fill(0)
-                        }
+                        burst()
                     } catch (_: Exception) {
                     } finally {
                         doneLatch.countDown()
@@ -351,20 +332,76 @@ class RawHybridKeyProvider(
                 }.start()
             }
             startLatch.countDown()
-            doneLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
-
-            Log.d("KMD", "Binder buffer successfully poisoned (${parallelThreads}x${roundsPerThread} concurrent).")
+            doneLatch.await(FLUSH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            val elapsedMs = (System.nanoTime() - startTime) / 1_000_000
+            Log.d("KMD", "$kind residue flush: ${completed.get()}/${threads * rounds} dummy ops in ${elapsedMs}ms")
         } catch (e: Exception) {
-            // Flush failures are only logged and do not impact the main decryption process
-            Log.w("KMD", "Binder buffer flush failed (ignored)", e)
+            Log.w("KMD", "$kind residue flush failed (ignored)", e)
         }
     }
 
+    /** Overwrites leftover 66-byte P-521 shared secrets (CBOR responses) in keystore2 / KeyMint HAL. */
+    private fun flushKeystoreEcdhResidue(keystorePrivateKey: PrivateKey) =
+        runParallelResidueFlush("ECDH") { completed, rounds ->
+            val dummyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM, ANDROID_KEYSTORE)
+            val burst: () -> Unit = {
+                repeat(rounds) {
+                    dummyAgreement.init(keystorePrivateKey)
+                    dummyAgreement.doPhase(dummyPubKey, true)
+                    dummyAgreement.generateSecret()?.fill(0)
+                    completed.incrementAndGet()
+                }
+            }
+            burst
+        }
+
     /**
-     * Polls the device lock state multiple times to ensure accuracy.
+     * Overwrites leftover 32-byte DEKs in keystore2 / KeyMint HAL after a 0x03 wrap or unwrap: each
+     * round encrypts 32 zero bytes (request side, like a wrap) and decrypts a fixed dummy ciphertext
+     * back to 32 zero bytes (response side, like an unwrap).
+     */
+    private fun flushKeystoreAesResidue(aesKey: SecretKey) {
+        if (!RawHybridDiagnostics.residueFlushEnabled) return
+        // Dummy ciphertext of 32 zero bytes under the current key; decrypting it yields 32-byte responses.
+        val sample = try {
+            val enc = Cipher.getInstance(DEK_WRAPPING_CIPHER)
+            enc.init(Cipher.ENCRYPT_MODE, aesKey)
+            enc.updateAAD(AES_FLUSH_AAD)
+            val iv = enc.iv
+            iv to enc.doFinal(ByteArray(DEK_SIZE_BYTES))
+        } catch (e: Exception) {
+            null
+        }
+        runParallelResidueFlush("AES") { completed, rounds ->
+            val burst: () -> Unit = {
+                repeat(rounds) {
+                    val enc = Cipher.getInstance(DEK_WRAPPING_CIPHER)
+                    enc.init(Cipher.ENCRYPT_MODE, aesKey)
+                    enc.updateAAD(AES_FLUSH_AAD)
+                    enc.doFinal(ByteArray(DEK_SIZE_BYTES))
+                    if (sample != null) {
+                        val dec = Cipher.getInstance(DEK_WRAPPING_CIPHER)
+                        dec.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, sample.first))
+                        dec.updateAAD(AES_FLUSH_AAD)
+                        dec.doFinal(sample.second).fill(0)
+                    }
+                    completed.incrementAndGet()
+                }
+            }
+            burst
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Lock state
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * Polls the device lock state multiple times to ensure accuracy (write-path decision).
      */
     private fun isDeviceLockedReliably(): Boolean {
-        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+        if (RawHybridDiagnostics.forceLockedWritePath) return true
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         for (i in 1..lockStatePollCount) {
             if (km.isDeviceLocked) return true
             if (i < lockStatePollCount) {
@@ -374,298 +411,233 @@ class RawHybridKeyProvider(
         return false
     }
 
+    /** Single, cheap lock-state check used by re-wrap on read (Keystore enforces the real policy). */
+    private fun isDeviceLockedNow(): Boolean {
+        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        return km.isDeviceLocked
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // KEK derivation (0x02)
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * Format 0x02: KEK = HKDF-SHA-512(Z, salt, "RawHybrid/asym/kek" || ephemeral public key),
+     * computed in the app by [SafeHkdf] (Z = ECDH shared secret).
+     */
+    private fun deriveAsymmetricKek(sharedSecret: ByteArray, ephemeralPublicKey: ByteArray, salt: ByteArray): ByteArray =
+        SafeHkdf.computeHkdf(sharedSecret, salt, HKDF_INFO_PREFIX_ASYMMETRIC + ephemeralPublicKey, KEK_SIZE_BYTES)
+
+    /** AAD of the DEK wrap: `format byte` (0x03) or `format byte || salt` (0x02). */
+    private fun wrapAad(format: Byte, salt: ByteArray?): ByteArray =
+        if (salt == null) byteArrayOf(format) else byteArrayOf(format) + salt
+
+    // ------------------------------------------------------------------------------------------
+    // DEK sealing / unsealing
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * [FDP_DAR_EXT.2] Uses the symmetric envelope (0x03) while unlocked in the default mode. Uses
+     * the asymmetric envelope (0x02) while locked or before the first unlock, in
+     * [RawHybridEnvelopeMode.ECDH_ONLY], or if the symmetric envelope fails.
+     */
+    private fun sealDekForCurrentLockState(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
+        if (envelopeMode == RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK && !isDeviceLockedReliably()) {
+            try {
+                return sealDekSymmetric(dek, dataIv, op)
+            } catch (e: Exception) {
+                Log.w(TAG, "$op: symmetric envelope (0x03) unavailable, using asymmetric (0x02)", e)
+            }
+        }
+        return sealDekAsymmetric(dek, dataIv, op)
+    }
+
+    /**
+     * Wraps [dek] in a new 0x03 envelope with the Keystore AES key. Needs the device unlocked (UDR).
+     * The DEK is sent to Keystore; the residue flush runs right after. [dek] is not modified.
+     */
+    private fun sealDekSymmetric(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
+        val aesKey = getOrCreateSymmetricKey()
+        val wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
+        try {
+            wrapCipher.init(Cipher.ENCRYPT_MODE, aesKey) // Keystore generates the IV
+            val wrapIv = wrapCipher.iv
+            wrapCipher.updateAAD(wrapAad(FORMAT_SYMMETRIC, null))
+            val wrappedDek = wrapCipher.doFinal(dek)
+            return EnvelopeHeader(FORMAT_SYMMETRIC, null, null, wrappedDek, wrapIv, dataIv)
+        } finally {
+            SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(FORMAT_SYMMETRIC)} =====")
+            flushKeystoreAesResidue(aesKey)
+        }
+    }
+
+    /**
+     * Wraps [dek] in a new 0x02 envelope with only the DE-cached public key. Works while locked
+     * and before the first unlock, because no Keystore secret is used. [dek] is not modified.
+     */
+    private fun sealDekAsymmetric(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
+        val recipientPubKey = loadRecipientPublicKey()
+        val salt = newSalt()
+        var ephemeralKeyPair: KeyPair? = null
+        var sharedSecret: ByteArray? = null
+        var kek: ByteArray? = null
+        var kekSpec: CleanSecretKeySpec? = null
+        var wrapCipher: Cipher? = null
+        try {
+            val ephemeralKpg = KeyPairGenerator.getInstance(EC_KEY_ALGORITHM).apply { initialize(ECGenParameterSpec(EC_CURVE)) }
+            // The ephemeral private key is not stored; it lives only in this JVM object scope.
+            val keyPair = ephemeralKpg.generateKeyPair()
+            ephemeralKeyPair = keyPair
+
+            val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
+            keyAgreement.init(keyPair.private)
+            keyAgreement.doPhase(recipientPubKey, true)
+            sharedSecret = keyAgreement.generateSecret()
+
+            val ephemeralPublicKey = keyPair.public.encoded
+            kek = deriveAsymmetricKek(sharedSecret!!, ephemeralPublicKey, salt)
+            kekSpec = CleanSecretKeySpec(kek, DEK_ALGORITHM)
+
+            wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
+            wrapCipher.init(Cipher.ENCRYPT_MODE, kekSpec)
+            val wrapIv = wrapCipher.iv
+            wrapCipher.updateAAD(wrapAad(FORMAT_ASYMMETRIC, salt))
+            val wrappedDek = wrapCipher.doFinal(dek)
+            return EnvelopeHeader(FORMAT_ASYMMETRIC, ephemeralPublicKey, salt, wrappedDek, wrapIv, dataIv)
+        } finally {
+            SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(FORMAT_ASYMMETRIC)} =====")
+            SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
+            val ephPrivBytes = ephemeralKeyPair?.private?.encoded
+            SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Private Key", ephPrivBytes)
+            ephPrivBytes?.fill(0) // copy created only for audit logging
+            SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Public Key)", recipientPubKey.encoded)
+            SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
+            SecurityAuditLogger.logKeyMaterial("Asymmetric KEK", kek)
+            // [FCS_CKM_EXT.4] Explicit zeroization
+            sharedSecret?.fill(0)
+            kek?.fill(0)
+            kekSpec?.let { if (!it.isDestroyed) it.destroy() }
+            wrapCipher?.let { clearCipherState(it) }
+        }
+    }
+
+    /**
+     * Recovers the DEK from [header]. Uses Android Keystore (ECDH for 0x02, AES-GCM for 0x03), so
+     * the corresponding key must be usable: UDR keys require the device to be unlocked (Keystore
+     * throws otherwise). The caller must zeroize the returned DEK.
+     */
+    private fun unsealDek(header: EnvelopeHeader, op: String): ByteArray =
+        if (header.format == FORMAT_SYMMETRIC) unsealDekSymmetric(header, op) else unsealDekAsymmetric(header, op)
+
+    private fun unsealDekSymmetric(header: EnvelopeHeader, op: String): ByteArray {
+        val aesKey = getOrCreateSymmetricKey()
+        val unwrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
+        try {
+            unwrapCipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.wrapIv))
+            unwrapCipher.updateAAD(wrapAad(FORMAT_SYMMETRIC, null))
+            return unwrapCipher.doFinal(header.wrappedDek)
+        } finally {
+            SecurityAuditLogger.logLine("===== $op: unseal DEK ${formatName(FORMAT_SYMMETRIC)} =====")
+            flushKeystoreAesResidue(aesKey)
+        }
+    }
+
+    private fun unsealDekAsymmetric(header: EnvelopeHeader, op: String): ByteArray {
+        val salt = header.salt ?: throw GeneralSecurityException("0x02 envelope without salt")
+        val ephemeralPublicKeyBytes = header.ephemeralPublicKey
+            ?: throw GeneralSecurityException("0x02 envelope without ephemeral public key")
+        var recipientPrivateKey: PrivateKey? = null
+        var sharedSecret: ByteArray? = null
+        var kek: ByteArray? = null
+        var kekSpec: CleanSecretKeySpec? = null
+        var unwrapCipher: Cipher? = null
+        try {
+            val privateKey = loadRecipientPrivateKey()
+            recipientPrivateKey = privateKey
+            val ephemeralPublicKey = KeyFactory.getInstance(EC_KEY_ALGORITHM)
+                .generatePublic(X509EncodedKeySpec(ephemeralPublicKeyBytes))
+
+            val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
+            keyAgreement.init(privateKey)
+            keyAgreement.doPhase(ephemeralPublicKey, true)
+            sharedSecret = keyAgreement.generateSecret()
+            flushKeystoreEcdhResidue(privateKey)
+
+            kek = deriveAsymmetricKek(sharedSecret!!, ephemeralPublicKeyBytes, salt)
+            kekSpec = CleanSecretKeySpec(kek, DEK_ALGORITHM)
+            unwrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
+            unwrapCipher.init(Cipher.DECRYPT_MODE, kekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.wrapIv))
+            unwrapCipher.updateAAD(wrapAad(FORMAT_ASYMMETRIC, salt))
+            return unwrapCipher.doFinal(header.wrappedDek)
+        } finally {
+            SecurityAuditLogger.logLine("===== $op: unseal DEK ${formatName(FORMAT_ASYMMETRIC)} =====")
+            // Keystore private keys are not extractable: encoded is null (logged as such).
+            SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Private Key)", recipientPrivateKey?.encoded)
+            SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
+            SecurityAuditLogger.logKeyMaterial("Asymmetric KEK", kek)
+            // [FCS_CKM_EXT.4] Explicit zeroization
+            sharedSecret?.fill(0)
+            kek?.fill(0)
+            kekSpec?.let { if (!it.isDestroyed) it.destroy() }
+            unwrapCipher?.let { clearCipherState(it) }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Aead
+    // ------------------------------------------------------------------------------------------
+
     private val rawHybridAead: Aead = object : Aead {
         override fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray {
-            // [FDP_DAR_EXT.2.4] If device is unlocked, prefer symmetric encryption (0x02)
-            if (!isDeviceLockedReliably()) {
-                try {
-                    return encryptSymmetric(plaintext, associatedData)
-                } catch (e: Exception) {
-                    Log.w("RawHybridKeyProvider", "Symmetric encryption failed, falling back to asymmetric", e)
-                }
-            }
-            return encryptAsymmetric(plaintext, associatedData)
-        }
-
-        private fun encryptSymmetric(plaintext: ByteArray, associatedData: ByteArray): ByteArray {
-            val recipientPubKey = loadSymmetricPublicKey()
-            val dekBytes = ByteArray(DEK_SIZE_BITS / 8)
-            var sharedSecret: ByteArray? = null
-            var kekBytes: ByteArray? = null
-            var ephemeralKeyPair: KeyPair? = null
-
+            val dekBytes = ByteArray(DEK_SIZE_BYTES)
             var dekSpec: CleanSecretKeySpec? = null
-            var kekSpec: CleanSecretKeySpec? = null
             var dataCipher: Cipher? = null
-            var wrapCipher: Cipher? = null
-
             try {
-                SecureRandom().nextBytes(dekBytes)
+                secureRandom.nextBytes(dekBytes)
                 dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
                 dataCipher = Cipher.getInstance(DATA_CIPHER)
                 dataCipher.init(Cipher.ENCRYPT_MODE, dekSpec)
                 dataCipher.updateAAD(associatedData)
-                val encryptedContent = dataCipher.doFinal(plaintext)
                 val dataIv = dataCipher.iv
-                val ephemeralKpg = KeyPairGenerator.getInstance(EC_KEY_ALGORITHM).apply { initialize(ECGenParameterSpec("secp521r1")) }
-                val keyPair = ephemeralKpg.generateKeyPair()
-                ephemeralKeyPair = keyPair
-
-                
-                val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-                keyAgreement.init(keyPair.private)
-
-                keyAgreement.doPhase(recipientPubKey, true)
-                sharedSecret = keyAgreement.generateSecret()
-
-                // Use masterKeyAlias + "_symmetric" for context to distinguish from asymmetric HKDF context
-                val contextString = "${masterKeyAlias}_symmetric_ec"
-                kekBytes =
-                        hkdfDerive(
-                                sharedSecret!!,
-                                contextString.toByteArray(Charsets.UTF_8),
-                                keyPair.public.encoded
-                        )
-
-                kekSpec = CleanSecretKeySpec(kekBytes, DEK_ALGORITHM)
-                
-                wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-                wrapCipher.init(Cipher.ENCRYPT_MODE, kekSpec)
-                val wrappedDek = wrapCipher.doFinal(dekBytes)
-                val wrapIv = wrapCipher.iv
-
-                return serializeEncryptedPackage(
-                        MAGIC_BYTE_SYMMETRIC,
-                        keyPair.public.encoded,
-                        wrappedDek,
-                        wrapIv,
-                        encryptedContent,
-                        dataIv
-                )
-
+                val header = sealDekForCurrentLockState(dekBytes, dataIv, "Encrypt")
+                val encryptedContent = dataCipher.doFinal(plaintext)
+                return serializeEnvelope(header, encryptedContent)
             } finally {
-                SecurityAuditLogger.logLine("===== Encrypt symmetric (Solution 2 - ECDH) =====")
-                SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
-                val ephPrivBytes = ephemeralKeyPair?.private?.encoded
-                SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Private Key", ephPrivBytes)
-                ephPrivBytes?.fill(0)//Have to clear just for this logging
-                SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Public Key)", recipientPubKey.encoded)
-                SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
-                SecurityAuditLogger.logKeyMaterial("Symmetric KEK", kekBytes)
                 SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
-                
+                // [FCS_CKM_EXT.4] Explicit zeroization
                 dekBytes.fill(0)
-                sharedSecret?.fill(0)
-                kekBytes?.fill(0)
-
                 dekSpec?.let { if (!it.isDestroyed) it.destroy() }
-                kekSpec?.let { if (!it.isDestroyed) it.destroy() }
                 dataCipher?.let { clearCipherState(it) }
-                wrapCipher?.let { clearCipherState(it) }
-            }
-        }
-
-        private fun encryptAsymmetric(plaintext: ByteArray, associatedData: ByteArray): ByteArray {
-            val recipientPubKey = loadRecipientPublicKey()
-            val dekBytes = ByteArray(DEK_SIZE_BITS / 8)
-            var sharedSecret: ByteArray? = null
-            var kekBytes: ByteArray? = null
-            var ephemeralKeyPair: KeyPair? = null
-
-            var dekSpec: CleanSecretKeySpec? = null
-            var kekSpec: CleanSecretKeySpec? = null
-            var dataCipher: Cipher? = null
-            var wrapCipher: Cipher? = null
-
-            try {
-                SecureRandom().nextBytes(dekBytes)
-                dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-                dataCipher = Cipher.getInstance(DATA_CIPHER)
-                dataCipher.init(Cipher.ENCRYPT_MODE, dekSpec)
-                dataCipher.updateAAD(associatedData)
-                val encryptedContent = dataCipher.doFinal(plaintext)
-                val dataIv = dataCipher.iv
-                val ephemeralKpg = KeyPairGenerator.getInstance(EC_KEY_ALGORITHM).apply { initialize(ECGenParameterSpec("secp521r1")) }
-                //TSF does not store the ephemeral private key and relies on JVM object scope for transient cleanup
-                val keyPair = ephemeralKpg.generateKeyPair()
-
-                ephemeralKeyPair = keyPair
-
-                val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-                keyAgreement.init(keyPair.private)
-
-                keyAgreement.doPhase(recipientPubKey, true)
-                sharedSecret = keyAgreement.generateSecret()
-                kekBytes =
-                        hkdfDerive(
-                                sharedSecret!!,
-                                masterKeyAlias.toByteArray(Charsets.UTF_8),
-                                keyPair.public.encoded
-                        )
-
-                kekSpec = CleanSecretKeySpec(kekBytes!!, DEK_ALGORITHM)
-
-                wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-                wrapCipher.init(Cipher.ENCRYPT_MODE, kekSpec)
-                val wrappedDek = wrapCipher.doFinal(dekBytes)
-                val wrapIv = wrapCipher.iv
-
-                return serializeEncryptedPackage(
-                        MAGIC_BYTE_ASYMMETRIC,
-                        keyPair.public.encoded,
-                        wrappedDek,
-                        wrapIv,
-                        encryptedContent,
-                        dataIv
-                )
-
-            } finally {
-                SecurityAuditLogger.logLine( "===== Encrypt asymmetric =====")
-                SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
-                val ephPrivBytes = ephemeralKeyPair?.private?.encoded
-                SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Private Key", ephPrivBytes)
-                ephPrivBytes?.fill(0)
-                SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Public Key)", recipientPubKey.encoded)
-
-                SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
-                SecurityAuditLogger.logKeyMaterial("Asymmetric KEK", kekBytes)
-                SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
-
-                // [FCS_CKM_EXT.4] Explicit zeroization: Prevent key remanence in memory
-                dekBytes.fill(0); sharedSecret?.fill(0); kekBytes?.fill(0)
-
-                dekSpec?.let {
-                    if (!it.isDestroyed) {
-                        it.destroy()
-                    }
-                }
-                kekSpec?.let {
-                    if (!it.isDestroyed) {
-                        it.destroy()
-                    }
-                }
-                dataCipher?.let { clearCipherState(it) }
-                wrapCipher?.let { clearCipherState(it) }
             }
         }
 
         override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray): ByteArray {
-            val pkg = deserializeEncryptedPackage(ciphertext)
+            val (header, encryptedContent) = deserializeEnvelope(ciphertext)
             var dekBytes: ByteArray? = null
-            var sharedSecret: ByteArray? = null
-            var kekBytes: ByteArray? = null
-            var recipientPrivateKey:Key? = null
-
             var dekSpec: CleanSecretKeySpec? = null
-            var kekSpec: CleanSecretKeySpec? = null
-
             val dataCipher = Cipher.getInstance(DATA_CIPHER)
-            val unwrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
             try {
-                if (pkg.magicByte == MAGIC_BYTE_ASYMMETRIC) {
-                    recipientPrivateKey = loadRecipientPrivateKey()
-                    val ephemeralPubKeySpec = X509EncodedKeySpec(pkg.ephemeralPublicKeyBytes!!)
-                    val ephemeralPublicKey = KeyFactory.getInstance(EC_KEY_ALGORITHM).generatePublic(ephemeralPubKeySpec)
-
-                    val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-                    keyAgreement.init(recipientPrivateKey!!)
-                    keyAgreement.doPhase(ephemeralPublicKey, true)
-                    sharedSecret = keyAgreement.generateSecret()
-                    flushKeystoreBinderBuffer(recipientPrivateKey)
-
-                    kekBytes = hkdfDerive(sharedSecret!!, masterKeyAlias.toByteArray(Charsets.UTF_8), pkg.ephemeralPublicKeyBytes!!)
-                    kekSpec = CleanSecretKeySpec(kekBytes!!, DEK_ALGORITHM)
-
-                    unwrapCipher.init(Cipher.DECRYPT_MODE, kekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, pkg.wrapIv))
-                    dekBytes = unwrapCipher.doFinal(pkg.wrappedDek)
-
-                } else if (pkg.magicByte == MAGIC_BYTE_SYMMETRIC) {
-                    recipientPrivateKey = loadSymmetricRecipientPrivateKey()
-                    val ephemeralPubKeySpec = X509EncodedKeySpec(pkg.ephemeralPublicKeyBytes!!)
-                    val ephemeralPublicKey = KeyFactory.getInstance(EC_KEY_ALGORITHM).generatePublic(ephemeralPubKeySpec)
-
-                    val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-                    keyAgreement.init(recipientPrivateKey!!)
-                    keyAgreement.doPhase(ephemeralPublicKey, true)
-                    sharedSecret = keyAgreement.generateSecret()
-                    flushKeystoreBinderBuffer(recipientPrivateKey)
-
-                    val contextString = "${masterKeyAlias}_symmetric_ec"
-                    kekBytes = hkdfDerive(sharedSecret!!, contextString.toByteArray(Charsets.UTF_8), pkg.ephemeralPublicKeyBytes!!)
-                    kekSpec = CleanSecretKeySpec(kekBytes!!, DEK_ALGORITHM)
-
-                    unwrapCipher.init(Cipher.DECRYPT_MODE, kekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, pkg.wrapIv))
-                    dekBytes = unwrapCipher.doFinal(pkg.wrappedDek)
-                } else {
-                    throw IllegalArgumentException("Unsupported magic byte")
-                }
-
+                dekBytes = unsealDek(header, "Decrypt")
                 dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-                dataCipher.init(Cipher.DECRYPT_MODE, dekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, pkg.dataIv))
+                dataCipher.init(Cipher.DECRYPT_MODE, dekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.dataIv))
                 dataCipher.updateAAD(associatedData)
-
-                return dataCipher.doFinal(pkg.encryptedContent)
+                return dataCipher.doFinal(encryptedContent)
             } finally {
-                // [FCS_CKM_EXT.4] Explicit zeroization: Prevent key remanence in memory
-                if(pkg.magicByte == MAGIC_BYTE_ASYMMETRIC) {
-                    //Basically this line would not be passed.
-                    SecurityAuditLogger.logLine( "===== Decrypt asymmetric =====")
-                    //Private Key should be null
-                    SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Private Key)",
-                        recipientPrivateKey?.encoded);
-                    SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
-                    SecurityAuditLogger.logKeyMaterial("Asymmetric KEK", kekBytes)
-                    SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
-                    pkg.ephemeralPublicKeyBytes?.fill(0)
-                } else {
-                    SecurityAuditLogger.logLine( "===== Decrypt symmetric =====")
-                    SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Private Key)", recipientPrivateKey?.encoded)
-                    SecurityAuditLogger.logKeyMaterial("DEK", dekBytes)
-                    SecurityAuditLogger.logKeyMaterial("KEK", kekBytes)
-                    SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
-                    pkg.ephemeralPublicKeyBytes?.fill(0)
-                }
-
+                SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
+                // [FCS_CKM_EXT.4] Explicit zeroization
                 dekBytes?.fill(0)
-                kekBytes?.fill(0)
-                sharedSecret?.fill(0)
-
-                dekSpec?.let {
-                    if (!it.isDestroyed) {
-                        it.destroy()
-                    }
-                }
-                kekSpec?.let {
-                    if (!it.isDestroyed) {
-                        it.destroy()
-                    }
-                }
-
-                try {
-                    // Use 'trackbreadcrumbs' or all-zeros as preferred!
-                    val dummyZeroKey = SecretKeySpec(ByteArray(32), "AES")
-
-                    // Random IV generation to completely avoid 'IV reuse error' in GCM mode
-                    val dummyIv = ByteArray(12)
-                    java.security.SecureRandom().nextBytes(dummyIv)
-                    val dummyParams = GCMParameterSpec(128, dummyIv)
-
-                    // Wipe the internal cache (DEK) of dataCipher
-                    dataCipher.init(Cipher.ENCRYPT_MODE, dummyZeroKey, dummyParams)
-
-                    // Also wipe the internal cache (KEK) of unwrapCipher!
-                    unwrapCipher?.init(Cipher.ENCRYPT_MODE, dummyZeroKey, dummyParams)
-
-                } catch (e: Exception) {
-                    android.util.Log.w("NiapSecAudit", "Wipe hack failed (ignored): ${e.message}")
-                }
-                //flushKeystoreIpcBuffers()
-
+                dekSpec?.let { if (!it.isDestroyed) it.destroy() }
+                // Also overwrites the cipher's cached key state
+                clearCipherState(dataCipher)
+                header.ephemeralPublicKey?.fill(0)
             }
         }
     }
 
-    // --- StreamingAead Implementation ---
+    // ------------------------------------------------------------------------------------------
+    // StreamingAead (same on-disk layout as the Aead path)
+    // ------------------------------------------------------------------------------------------
+
     private val rawHybridStreamingAead: StreamingAead = object : StreamingAead {
         override fun newEncryptingChannel(
             ciphertextDestination: WritableByteChannel?,
@@ -689,276 +661,59 @@ class RawHybridKeyProvider(
         }
 
         override fun newEncryptingStream(ciphertext: OutputStream, associatedData: ByteArray): OutputStream {
-            // [FDP_DAR_EXT.2.4] If device is unlocked, prefer symmetric encryption (0x02)
-            if (!isDeviceLockedReliably()) {
-                try {
-                    return newEncryptingStreamSymmetric(ciphertext, associatedData)
-                } catch (e: Exception) {
-                    Log.w("RawHybridKeyProvider", "Symmetric stream encryption failed, falling back to asymmetric", e)
-                }
-            }
-            return newEncryptingStreamAsymmetric(ciphertext, associatedData)
-        }
-
-        /**
-         * [FCS_CKM_EXT.4] Solution 2 (ECDH `symmetric_ec`) symmetric stream encryption.
-         *
-         * Wraps the 32-byte DEK in-process using a KEK derived from an ephemeral P-521 ECDH
-         * exchange with the hardware-backed UDR `symmetric_ec` key pair, so the raw plaintext
-         * DEK never crosses Binder IPC into `keystore2` or `keymint-trusty` (matching the wire
-         * format of [encryptSymmetric] and [rewrapKeyToSymmetricUdr]).
-         */
-        private fun newEncryptingStreamSymmetric(ciphertext: OutputStream, associatedData: ByteArray): OutputStream {
-            val recipientPubKey = loadSymmetricPublicKey()
-            val dekBytes = ByteArray(DEK_SIZE_BITS / 8)
-            var sharedSecret: ByteArray? = null
-            var kekBytes: ByteArray? = null
-            var ephemeralKeyPair: KeyPair? = null
-
+            val dekBytes = ByteArray(DEK_SIZE_BYTES)
             var dekSpec: CleanSecretKeySpec? = null
-            var kekSpec: CleanSecretKeySpec? = null
-            var wrapCipher: Cipher? = null
             var dataCipher: Cipher? = null
             var streamReturned = false
-
             try {
-                SecureRandom().nextBytes(dekBytes)
+                secureRandom.nextBytes(dekBytes)
                 dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-
-                val ephemeralKpg = KeyPairGenerator.getInstance(EC_KEY_ALGORITHM)
-                    .apply { initialize(ECGenParameterSpec("secp521r1")) }
-                val keyPair = ephemeralKpg.generateKeyPair()
-                ephemeralKeyPair = keyPair
-
-                val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-                keyAgreement.init(keyPair.private)
-                keyAgreement.doPhase(recipientPubKey, true)
-                sharedSecret = keyAgreement.generateSecret()
-
-                val contextString = "${masterKeyAlias}_symmetric_ec"
-                kekBytes = hkdfDerive(
-                    sharedSecret!!,
-                    contextString.toByteArray(Charsets.UTF_8),
-                    keyPair.public.encoded
-                )
-                kekSpec = CleanSecretKeySpec(kekBytes!!, DEK_ALGORITHM)
-
-                wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-                wrapCipher.init(Cipher.ENCRYPT_MODE, kekSpec)
-                val wrappedDek = wrapCipher.doFinal(dekBytes)
-                val wrapIv = wrapCipher.iv
-
                 dataCipher = Cipher.getInstance(DATA_CIPHER)
                 dataCipher.init(Cipher.ENCRYPT_MODE, dekSpec)
                 dataCipher.updateAAD(associatedData)
-                val dataIv = dataCipher.iv
-
+                // The header is complete before anything is written, so a failed 0x03 attempt
+                // can fall back to 0x02 without leaving a partial header in the output.
+                val header = sealDekForCurrentLockState(dekBytes, dataCipher.iv, "Stream Encrypt")
                 val dos = DataOutputStream(ciphertext)
-                dos.writeByte(MAGIC_BYTE_SYMMETRIC.toInt())
-                val ephKeyBytes = keyPair.public.encoded
-                dos.writeInt(ephKeyBytes.size)
-                dos.write(ephKeyBytes)
-                dos.writeInt(wrappedDek.size)
-                dos.write(wrappedDek)
-                dos.writeInt(wrapIv.size)
-                dos.write(wrapIv)
-                dos.writeInt(dataIv.size)
-                dos.write(dataIv)
+                header.writeTo(dos)
                 dos.flush()
 
-                val keySpecForClose = dekSpec
-                streamReturned = true
-                return ZeroizingCipherEncryptOutputStream(ciphertext, dataCipher, keySpecForClose)
-            } finally {
-                SecurityAuditLogger.logLine("===== Stream Encrypt symmetric (Solution 2 - ECDH) =====")
-                SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
-                val ephPrivBytes = ephemeralKeyPair?.private?.encoded
-                SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Private Key", ephPrivBytes)
-                ephPrivBytes?.fill(0)
-                SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Public Key)", recipientPubKey.encoded)
-                SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
-                SecurityAuditLogger.logKeyMaterial("Symmetric KEK", kekBytes)
-                SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
-
-                dekBytes.fill(0)
-                sharedSecret?.fill(0)
-                kekBytes?.fill(0)
-                kekSpec?.let { if (!it.isDestroyed) it.destroy() }
-                wrapCipher?.let { clearCipherState(it) }
-                if (!streamReturned) {
-                    dekSpec?.let { if (!it.isDestroyed) it.destroy() }
-                    dataCipher?.let { clearCipherState(it) }
-                }
-            }
-        }
-
-        private fun newEncryptingStreamAsymmetric(ciphertext: OutputStream, associatedData: ByteArray): OutputStream {
-            val recipientPubKey = loadRecipientPublicKey()
-            val dekBytes = ByteArray(DEK_SIZE_BITS / 8)
-            var sharedSecret: ByteArray? = null
-            var kekBytes: ByteArray? = null
-            var ephemeralKeyPair: KeyPair? = null
-
-            var dekSpec: CleanSecretKeySpec? = null
-            var kekSpec: CleanSecretKeySpec? = null
-            var wrapCipher: Cipher? = null
-            var dataCipher: Cipher? = null
-            var streamReturned = false
-
-            try {
-                SecureRandom().nextBytes(dekBytes)
-                dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-
-                val ephemeralKpg = KeyPairGenerator.getInstance(EC_KEY_ALGORITHM).apply { initialize(ECGenParameterSpec("secp521r1")) }
-                val keyPair = ephemeralKpg.generateKeyPair()
-                ephemeralKeyPair = keyPair
-
-                val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-                keyAgreement.init(keyPair.private)
-
-                keyAgreement.doPhase(recipientPubKey, true)
-                sharedSecret = keyAgreement.generateSecret()
-
-                kekBytes =
-                    hkdfDerive(
-                        sharedSecret!!,
-                        masterKeyAlias.toByteArray(Charsets.UTF_8),
-                        keyPair.public.encoded
-                    )
-
-                kekSpec = CleanSecretKeySpec(kekBytes, DEK_ALGORITHM)
-
-                wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-                wrapCipher.init(Cipher.ENCRYPT_MODE, kekSpec)
-                val wrappedDek = wrapCipher.doFinal(dekBytes)
-                val wrapIv = wrapCipher.iv
-
-                dataCipher = Cipher.getInstance(DATA_CIPHER)
-                dataCipher.init(Cipher.ENCRYPT_MODE, dekSpec)
-                dataCipher.updateAAD(associatedData)
-                val dataIv = dataCipher.iv
-
-                // Write Header directly to the output stream
-                val dos = DataOutputStream(ciphertext)
-                dos.writeByte(MAGIC_BYTE_ASYMMETRIC.toInt())
-                val ephKeyBytes = keyPair.public.encoded
-
-                dos.writeInt(ephKeyBytes.size)
-                dos.write(ephKeyBytes)
-                dos.writeInt(wrappedDek.size)
-                dos.write(wrappedDek)
-                dos.writeInt(wrapIv.size)
-                dos.write(wrapIv)
-                dos.writeInt(dataIv.size)
-                dos.write(dataIv)
-                dos.flush()
-
-                // [FCS_CKM_EXT.4] Defer DEK zeroization until stream close() so lazy JCA/Conscrypt
+                // [FCS_CKM_EXT.4] Defer DEK destruction until stream close() so lazy JCA/Conscrypt
                 // AEAD context initialization does not read a zeroed key buffer.
                 val keySpecForClose = dekSpec
                 streamReturned = true
                 return ZeroizingCipherEncryptOutputStream(ciphertext, dataCipher, keySpecForClose)
             } finally {
-                SecurityAuditLogger.logLine("===== Stream Encrypt asymmetric =====")
-                SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
-                val ephPrivBytes = ephemeralKeyPair?.private?.encoded
-
-                SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Private Key", ephPrivBytes)
-
-                ephPrivBytes?.fill(0)
-
-                SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Public Key)", recipientPubKey.encoded)
-                SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
-                SecurityAuditLogger.logKeyMaterial("Asymmetric KEK", kekBytes)
                 SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
-                dekBytes.fill(0); sharedSecret?.fill(0); kekBytes?.fill(0)
-
-                wrapCipher?.let { clearCipherState(it) }
+                dekBytes.fill(0)
                 if (!streamReturned) {
                     dekSpec?.let { if (!it.isDestroyed) it.destroy() }
                     dataCipher?.let { clearCipherState(it) }
                 }
-
-                kekSpec?.let { if (!it.isDestroyed) it.destroy() }
             }
         }
 
         override fun newDecryptingStream(ciphertext: InputStream, associatedData: ByteArray): InputStream {
-            val dis = DataInputStream(ciphertext)
-            val magicByte = dis.readByte()
-            val isSymmetric = when (magicByte) {
-                MAGIC_BYTE_ASYMMETRIC -> false
-                MAGIC_BYTE_SYMMETRIC -> true
-                else -> throw IllegalArgumentException("Unsupported magic byte: $magicByte")
-            }
-
-            val recipientPrivateKey = if (isSymmetric) {
-                loadSymmetricRecipientPrivateKey()
-            } else {
-                loadRecipientPrivateKey()
-            }
-            val ephKeyLen = dis.readInt()
-            val ephKeyBytes = ByteArray(ephKeyLen).apply { dis.readFully(this) }
-            val ephemeralPublicKey = KeyFactory.getInstance(EC_KEY_ALGORITHM)
-                .generatePublic(X509EncodedKeySpec(ephKeyBytes))
-
-            val wrapDekLen = dis.readInt()
-            val wrappedDek = ByteArray(wrapDekLen).apply { dis.readFully(this) }
-
-            val wrapIvLen = dis.readInt()
-            val wrapIv = ByteArray(wrapIvLen).apply { dis.readFully(this) }
-
-            val dataIvLen = dis.readInt()
-            val dataIv = ByteArray(dataIvLen).apply { dis.readFully(this) }
-
+            // DataInputStream does not read ahead, so the remaining bytes of [ciphertext] are the content.
+            val header = EnvelopeHeader.readFrom(DataInputStream(ciphertext))
             var dekBytes: ByteArray? = null
-            var sharedSecret: ByteArray? = null
-            var kekBytes: ByteArray? = null
             var dekSpec: CleanSecretKeySpec? = null
-            var kekSpec: CleanSecretKeySpec? = null
-            var unwrapCipher: Cipher? = null
             var dataCipher: Cipher? = null
             var streamReturned = false
-
             try {
-                val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-                keyAgreement.init(recipientPrivateKey)
-                keyAgreement.doPhase(ephemeralPublicKey, true)
-                sharedSecret = keyAgreement.generateSecret()
-                flushKeystoreBinderBuffer(recipientPrivateKey)
-
-                val hkdfContext = if (isSymmetric) "${masterKeyAlias}_symmetric_ec" else masterKeyAlias
-                kekBytes = hkdfDerive(sharedSecret!!, hkdfContext.toByteArray(Charsets.UTF_8), ephKeyBytes)
-                kekSpec = CleanSecretKeySpec(kekBytes!!, DEK_ALGORITHM)
-
-                unwrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-                unwrapCipher.init(Cipher.DECRYPT_MODE, kekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, wrapIv))
-                dekBytes = unwrapCipher.doFinal(wrappedDek)
-
-                dataCipher = Cipher.getInstance(DATA_CIPHER)
+                dekBytes = unsealDek(header, "Stream Decrypt")
                 dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-                dataCipher.init(Cipher.DECRYPT_MODE, dekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, dataIv))
+                dataCipher = Cipher.getInstance(DATA_CIPHER)
+                dataCipher.init(Cipher.DECRYPT_MODE, dekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.dataIv))
                 dataCipher.updateAAD(associatedData)
 
                 val keySpecForClose = dekSpec
                 streamReturned = true
                 return ZeroizingCipherDecryptInputStream(ciphertext, dataCipher, keySpecForClose)
             } finally {
-                SecurityAuditLogger.logLine(
-                    if (isSymmetric) "===== Stream Decrypt symmetric (Solution 2 - ECDH) ====="
-                    else "===== Stream Decrypt asymmetric ====="
-                )
-                SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Private Key)", recipientPrivateKey.encoded)
-                SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
-                SecurityAuditLogger.logKeyMaterial(if (isSymmetric) "Symmetric KEK" else "Asymmetric KEK", kekBytes)
                 SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
-                ephKeyBytes.fill(0)
-                sharedSecret?.fill(0)
-                kekBytes?.fill(0)
                 dekBytes?.fill(0)
-
-                unwrapCipher?.let { clearCipherState(it) }
-                kekSpec?.let { if (!it.isDestroyed) it.destroy() }
+                header.ephemeralPublicKey?.fill(0)
                 if (!streamReturned) {
                     dekSpec?.let { if (!it.isDestroyed) it.destroy() }
                     dataCipher?.let { clearCipherState(it) }
@@ -970,175 +725,144 @@ class RawHybridKeyProvider(
     override fun getAead(): Aead = rawHybridAead
     override fun getStreamingAead(): StreamingAead = rawHybridStreamingAead
     override fun getUnlockDeviceRequired(): Boolean = unlockedDeviceRequired
-    override fun rewrapKeyToSymmetricUdr(encryptedDek: ByteArray): ByteArray {
 
-        val pkg = deserializeEncryptedPackage(encryptedDek)
-        if (pkg.magicByte == MAGIC_BYTE_SYMMETRIC) return encryptedDek
+    /**
+     * [FDP_DAR_EXT.2.4] Re-wraps the DEK of a 0x02 envelope into a new 0x03 symmetric envelope.
+     * The content ciphertext and its IV are reused unchanged. Needs the device to be unlocked.
+     * Returns the input unchanged when no re-wrap is needed (0x03, or [RawHybridEnvelopeMode.ECDH_ONLY]).
+     */
+    override fun rewrapKeyToSymmetricUdr(encryptedDek: ByteArray): ByteArray {
+        val (header, encryptedContent) = deserializeEnvelope(encryptedDek)
+        if (!needsRewrap(header.format)) return encryptedDek
 
         var dekBytes: ByteArray? = null
-        var newWrappedDek: ByteArray? = null
-        var newWrapIv: ByteArray? = null
-        var symmetricSharedSecret: ByteArray? = null
-        var symmetricKekBytes: ByteArray? = null
-        var symmetricKekSpec: CleanSecretKeySpec? = null
-        var ephemeralPublicKeyBytes: ByteArray? = null
-        var wrapCipher: Cipher? = null
-
         try {
-            // 1. Decrypt existing asymmetric wrapper to get DEK
-            val recipientPrivateKey = loadRecipientPrivateKey()
-            val ephemeralPubKeySpec = X509EncodedKeySpec(pkg.ephemeralPublicKeyBytes!!)
-            val ephemeralPublicKey = KeyFactory.getInstance(EC_KEY_ALGORITHM).generatePublic(ephemeralPubKeySpec)
-            var sharedSecret: ByteArray? = null
-            var kekBytes: ByteArray? = null
-            var kekSpec: CleanSecretKeySpec? = null
-            var unwrapCipher: Cipher? = null
-            try {
-                val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-                keyAgreement.init(recipientPrivateKey!!)
-                keyAgreement.doPhase(ephemeralPublicKey, true)
-                sharedSecret = keyAgreement.generateSecret()
-                flushKeystoreBinderBuffer(recipientPrivateKey)
-                kekBytes = hkdfDerive(sharedSecret!!, masterKeyAlias.toByteArray(Charsets.UTF_8), pkg.ephemeralPublicKeyBytes!!)
-                kekSpec = CleanSecretKeySpec(kekBytes, DEK_ALGORITHM)
-                unwrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-                unwrapCipher.init(Cipher.DECRYPT_MODE, kekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, pkg.wrapIv))
-                dekBytes = unwrapCipher.doFinal(pkg.wrappedDek)
-            } finally {
-                SecurityAuditLogger.logLine("===== Rewrap: Decrypt asymmetric phase =====")
-                SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Private Key)", recipientPrivateKey.encoded)
-                SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
-                SecurityAuditLogger.logKeyMaterial("Asymmetric KEK", kekBytes)
-                sharedSecret?.fill(0)
-                kekBytes?.fill(0)
-
-                kekSpec?.let { if (!it.isDestroyed) it.destroy() }
-                unwrapCipher?.let { clearCipherState(it) }
-            }
-
-            // 2. Re-wrap DEK with symmetric master key (using ECDH as per new Solution 2)
-            val symmetricRecipientPubKey = loadSymmetricPublicKey()
-            val ephemeralKpg = KeyPairGenerator.getInstance(EC_KEY_ALGORITHM).apply { initialize(ECGenParameterSpec("secp521r1")) }
-            val keyPair = ephemeralKpg.generateKeyPair()
-            
-            val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-            keyAgreement.init(keyPair.private)
-            keyAgreement.doPhase(symmetricRecipientPubKey, true)
-            symmetricSharedSecret = keyAgreement.generateSecret()
-            
-            val contextString = "${masterKeyAlias}_symmetric_ec"
-            symmetricKekBytes = hkdfDerive(symmetricSharedSecret!!, contextString.toByteArray(Charsets.UTF_8), keyPair.public.encoded)
-            symmetricKekSpec = CleanSecretKeySpec(symmetricKekBytes!!, DEK_ALGORITHM)
-            
-            wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-            wrapCipher.init(Cipher.ENCRYPT_MODE, symmetricKekSpec)
-            newWrappedDek = wrapCipher.doFinal(dekBytes)
-            newWrapIv = wrapCipher.iv
-            ephemeralPublicKeyBytes = keyPair.public.encoded
-
-            // 3. Return new package with symmetric magic byte and ephemeral public key
-            return serializeEncryptedPackage(
-                MAGIC_BYTE_SYMMETRIC,
-                ephemeralPublicKeyBytes,
-                newWrappedDek,
-                newWrapIv,
-                pkg.encryptedContent,
-                pkg.dataIv
-            )
+            dekBytes = unsealDek(header, "Rewrap")
+            val newHeader = sealDekSymmetric(dekBytes, header.dataIv, "Rewrap")
+            return serializeEnvelope(newHeader, encryptedContent)
         } finally {
-            SecurityAuditLogger.logLine("===== Rewrap: Re-encrypt symmetric phase =====")
-            SecurityAuditLogger.logKeyMaterial("Symmetric Ephemeral Public Key", ephemeralPublicKeyBytes)
-            SecurityAuditLogger.logKeyMaterial("Symmetric Shared Secret", symmetricSharedSecret)
-            SecurityAuditLogger.logKeyMaterial("Symmetric KEK", symmetricKekBytes)
             SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
-            
             dekBytes?.fill(0)
-            newWrappedDek?.fill(0)
-            newWrapIv?.fill(0)
-            symmetricSharedSecret?.fill(0)
-            symmetricKekBytes?.fill(0)
-
-            symmetricKekSpec?.let { if (!it.isDestroyed) it.destroy() }
-            wrapCipher?.let { clearCipherState(it) }
+            header.ephemeralPublicKey?.fill(0)
         }
     }
 
     override fun isSymmetricallyWrapped(encryptedDek: ByteArray): Boolean {
         if (encryptedDek.isEmpty()) return false
-        return encryptedDek[0] == MAGIC_BYTE_SYMMETRIC
+        return encryptedDek[0] == FORMAT_SYMMETRIC
     }
+
+    /** Only the default mode re-wraps, and only 0x02 files. */
+    override fun needsRewrap(formatByte: Byte): Boolean =
+        envelopeMode == RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK && formatByte == FORMAT_ASYMMETRIC
+
+    override fun shouldRewrapOnRead(formatByte: Byte): Boolean =
+        needsRewrap(formatByte) && !isDeviceLockedNow()
 
     override fun destroy() {
         // [FCS_CKM_EXT.4] & [FCS_STG_EXT.2] Secure deletion from persistent storage
-        try {
-            val aliasesToDelete = listOf(
-                masterKeyAlias,
-                "${masterKeyAlias}_symmetric_ec",
-                symmetricMasterKeyAlias,
-                "${masterKeyAlias}_wrapping"
-            )
-            for (alias in aliasesToDelete) {
+        val aliasesToDelete = listOf(
+            masterKeyAlias,
+            symmetricKeyAlias,
+            // Keys that earlier development builds created; deleted so that none are left behind.
+            "${masterKeyAlias}_kdf_hmac",
+            "${masterKeyAlias}_symmetric_ec",
+            "${masterKeyAlias}_symmetric",
+            "${masterKeyAlias}_wrapping"
+        )
+        for (alias in aliasesToDelete) {
+            try {
                 if (keyStore.containsAlias(alias)) {
                     keyStore.deleteEntry(alias)
                 }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to delete Keystore alias $alias: ${e.message}")
             }
+        }
+        try {
             prefs.edit().clear().apply()
         } catch (e: Exception) { }
     }
 }
 
-private data class EncryptedPackage(
-    val magicByte: Byte,
-    val ephemeralPublicKeyBytes: ByteArray?,
+/**
+ * Parsed envelope header. On-disk layout (all lengths are big-endian 32-bit ints):
+ *
+ *     0x02 : format | len eph | eph | len salt | salt | len wrapped | wrapped | len wrapIv | wrapIv | len dataIv | dataIv | content
+ *     0x03 : format | len wrapped | wrapped | len wrapIv | wrapIv | len dataIv | dataIv | content
+ */
+private class EnvelopeHeader(
+    val format: Byte,
+    val ephemeralPublicKey: ByteArray?,
+    val salt: ByteArray?,
     val wrappedDek: ByteArray,
     val wrapIv: ByteArray,
-    val encryptedContent: ByteArray,
     val dataIv: ByteArray
-)
-
-private fun serializeEncryptedPackage(magicByte: Byte, ephemeralPublicKeyBytes: ByteArray?, wrappedDek: ByteArray, wrapIv: ByteArray, encryptedContent: ByteArray, dataIv: ByteArray): ByteArray {
-    val bos = ByteArrayOutputStream()
-    DataOutputStream(bos).use {
-        it.writeByte(magicByte.toInt())
-        // WORKAROUND [FCS_CKM_EXT.4] Residual key material mitigation: Both Asymmetric AND Symmetric modes now use ECDH
-        // (Hybrid Envelope Encryption) to avoid raw DEK exposure in Binder IPC.
-        if (magicByte == RawHybridKeyProvider.MAGIC_BYTE_ASYMMETRIC || magicByte == RawHybridKeyProvider.MAGIC_BYTE_SYMMETRIC) {
-            val ephKey = ephemeralPublicKeyBytes ?: throw IllegalArgumentException("Ephemeral public key required for ECDH mode")
-            it.writeInt(ephKey.size)
-            it.write(ephKey)
+) {
+    fun writeTo(out: DataOutputStream) {
+        out.writeByte(format.toInt())
+        if (format == RawHybridKeyProvider.FORMAT_ASYMMETRIC) {
+            val eph = ephemeralPublicKey ?: throw IllegalArgumentException("Ephemeral public key required for 0x02")
+            val s = salt ?: throw IllegalArgumentException("Salt required for 0x02")
+            out.writeInt(eph.size)
+            out.write(eph)
+            out.writeInt(s.size)
+            out.write(s)
         }
-        it.writeInt(wrappedDek.size)
-        it.write(wrappedDek)
-        it.writeInt(wrapIv.size)
-        it.write(wrapIv)
-        it.writeInt(dataIv.size)
-        it.write(dataIv)
+        out.writeInt(wrappedDek.size)
+        out.write(wrappedDek)
+        out.writeInt(wrapIv.size)
+        out.write(wrapIv)
+        out.writeInt(dataIv.size)
+        out.write(dataIv)
+    }
+
+    companion object {
+        // Header field bounds (reject malformed or hostile files before allocating)
+        private const val MAX_EPHEMERAL_KEY_BYTES = 512
+        private const val MAX_WRAPPED_DEK_BYTES = 256
+        private const val MIN_IV_BYTES = 12
+        private const val MAX_IV_BYTES = 16
+
+        fun readFrom(input: DataInputStream): EnvelopeHeader {
+            val format = input.readByte()
+            if (!RawHybridKeyProvider.isKnownFormat(format)) {
+                throw GeneralSecurityException("Unsupported envelope format: ${RawHybridKeyProvider.formatName(format)}")
+            }
+            var eph: ByteArray? = null
+            var salt: ByteArray? = null
+            if (format == RawHybridKeyProvider.FORMAT_ASYMMETRIC) {
+                eph = readField(input, "ephemeral key", 1, MAX_EPHEMERAL_KEY_BYTES)
+                salt = readField(input, "salt", RawHybridKeyProvider.SALT_SIZE_BYTES, RawHybridKeyProvider.SALT_SIZE_BYTES)
+            }
+            val wrappedDek = readField(input, "wrapped DEK", 1, MAX_WRAPPED_DEK_BYTES)
+            val wrapIv = readField(input, "wrap IV", MIN_IV_BYTES, MAX_IV_BYTES)
+            val dataIv = readField(input, "data IV", MIN_IV_BYTES, MAX_IV_BYTES)
+            return EnvelopeHeader(format, eph, salt, wrappedDek, wrapIv, dataIv)
+        }
+
+        private fun readField(input: DataInputStream, name: String, minLen: Int, maxLen: Int): ByteArray {
+            val len = input.readInt()
+            if (len < minLen || len > maxLen) {
+                throw GeneralSecurityException("Malformed envelope: $name length $len not in [$minLen, $maxLen]")
+            }
+            return ByteArray(len).also { input.readFully(it) }
+        }
+    }
+}
+
+private fun serializeEnvelope(header: EnvelopeHeader, encryptedContent: ByteArray): ByteArray {
+    val bos = ByteArrayOutputStream(encryptedContent.size + 256)
+    DataOutputStream(bos).use {
+        header.writeTo(it)
         it.write(encryptedContent)
     }
     return bos.toByteArray()
 }
 
-private fun deserializeEncryptedPackage(ciphertext: ByteArray): EncryptedPackage {
-    val buffer = ByteBuffer.wrap(ciphertext)
-
-    val magicByte = buffer.get()
-    var ephKey: ByteArray? = null
-    
-    // WORKAROUND [FCS_CKM_EXT.4] Residual key material mitigation: Both Asymmetric AND Symmetric modes now use ECDH
-    // (Hybrid Envelope Encryption) to avoid raw DEK exposure in Binder IPC.
-    if (magicByte == RawHybridKeyProvider.MAGIC_BYTE_ASYMMETRIC || magicByte == RawHybridKeyProvider.MAGIC_BYTE_SYMMETRIC) {
-        val ephKeySize = buffer.int
-        ephKey = ByteArray(ephKeySize).apply { buffer.get(this) }
-    } else {
-        throw IllegalArgumentException("Invalid magic byte or unsupported format: $magicByte")
-    }
-
-    val wrapDekSize = buffer.int
-    val wrapDek = ByteArray(wrapDekSize).apply { buffer.get(this) }
-    val wrapIvSize = buffer.int
-    val wrapIv = ByteArray(wrapIvSize).apply { buffer.get(this) }
-    val dataIvSize = buffer.int
-    val dataIv = ByteArray(dataIvSize).apply { buffer.get(this) }
-    val content = ByteArray(buffer.remaining()).apply { buffer.get(this) }
-    return EncryptedPackage(magicByte, ephKey, wrapDek, wrapIv, content, dataIv)
+private fun deserializeEnvelope(ciphertext: ByteArray): Pair<EnvelopeHeader, ByteArray> {
+    val input = DataInputStream(ByteArrayInputStream(ciphertext))
+    val header = EnvelopeHeader.readFrom(input)
+    val content = input.readBytes()
+    return header to content
 }

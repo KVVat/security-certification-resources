@@ -30,14 +30,27 @@ import java.io.OutputStream
 
 /**
  * Manages encryption and decryption operations for files and strings using a configurable KeyProvider.
+ *
+ * Defaults: [KeyProviderType.RAW_HYBRID] with `unlockedDeviceRequired = true`. Data written while
+ * the device is locked can then only be read after the user unlocks the device.
+ *
+ * @param envelopeMode RAW_HYBRID only: [RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK] (default,
+ *   FDP_DAR_EXT.2.4) or [RawHybridEnvelopeMode.ECDH_ONLY] (no symmetric re-encryption; Keystore
+ *   never receives a DEK).
+ * @param rewrapOnRead [FDP_DAR_EXT.2.4] When true (default), reading a file that was written
+ *   while the device was locked re-wraps its key to the symmetric unlocked-only format first, if
+ *   the device is unlocked. This applies to [decryptFromFile] and [decryptFromFileStream];
+ *   strings are not re-wrapped.
  */
 class EncryptionManager(
     context: Context,
     masterKeyUri: String,
-    val providerType: KeyProviderType = KeyProviderType.HYBRID,
-    unlockedDeviceRequired: Boolean = false,
+    val providerType: KeyProviderType = KeyProviderType.RAW_HYBRID,
+    unlockedDeviceRequired: Boolean = true,
     lockStatePollCount: Int = 5,
     lockStatePollIntervalMs: Long = 100,
+    rewrapOnRead: Boolean = true,
+    envelopeMode: RawHybridEnvelopeMode = RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK,
     private val encryptionProvider: EncryptionProvider = TinkEncryptionProvider(context,
         when (providerType) {
             KeyProviderType.RAW ->
@@ -45,7 +58,7 @@ class EncryptionManager(
             KeyProviderType.HYBRID ->
                 HybridKeyProvider(context, masterKeyUri, unlockedDeviceRequired, "tink_keyset_${masterKeyUri.replace("android-keystore://", "")}")
             KeyProviderType.RAW_HYBRID ->
-                RawHybridKeyProvider(context, masterKeyUri, unlockedDeviceRequired, "tink_keyset_${masterKeyUri.replace("android-keystore://", "")}", lockStatePollCount, lockStatePollIntervalMs)
+                RawHybridKeyProvider(context, masterKeyUri, unlockedDeviceRequired, "tink_keyset_${masterKeyUri.replace("android-keystore://", "")}", lockStatePollCount, lockStatePollIntervalMs, envelopeMode)
             KeyProviderType.NONE ->
                 NoOpKeyProvider()
         },
@@ -54,7 +67,8 @@ class EncryptionManager(
             KeyProviderType.HYBRID -> "EHBT".toByteArray()
             KeyProviderType.RAW_HYBRID -> "EHBR".toByteArray()
             KeyProviderType.NONE -> "NONE".toByteArray()
-        }
+        },
+        rewrapOnRead
     )
 ) {
 
@@ -157,17 +171,19 @@ class EncryptionManager(
     }
 
     /**
-     * Re-wraps the file key from asymmetric to symmetric scheme.
-     * This is useful for transitioning data received while locked to a more permanent
-     * symmetric protection after the device is unlocked (FDP_DAR_EXT.2.4 compliance).
+     * Re-wraps the file key from the locked-state (asymmetric) scheme to the symmetric scheme.
+     * Use it to move data received while locked to symmetric, unlocked-only protection after
+     * the device is unlocked (FDP_DAR_EXT.2.4). For RAW_HYBRID: envelope 0x02 (asymmetric) -> 0x03 (symmetric).
+     * Requires the device to be unlocked. Returns true if the file is (now) symmetrically wrapped.
      */
     fun rewrapFileKey(file: File): Boolean {
         return encryptionProvider.rewrapFileKey(android.net.Uri.fromFile(file))
     }
 
     /**
-     * Sweeps the app's files directory and re-wraps all pending encrypted files
-     * to the symmetric scheme.
+     * Sweeps the top level of the app's files directory (no subdirectories) and re-wraps all
+     * pending encrypted files to the symmetric scheme. Use [sweepAndRewrapDirectory] for other
+     * directories.
      */
     fun sweepAndRewrapPendingFiles() {
         encryptionProvider.sweepAndRewrapPendingFiles()

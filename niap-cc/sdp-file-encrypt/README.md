@@ -16,10 +16,13 @@ This library is designed to meet the strict security requirements of the **NIAP 
 ### Key Implementation: `RawHybridKeyProvider`
 Unlike standard high-level wrappers, our `RawHybridKeyProvider` uses raw JCA primitives to ensure full control over the key lifecycle, specifically addressing memory zeroization requirements.
 
-* **Algorithm**: Hybrid Encryption Scheme (ECDH P-521 + HKDF-SHA512 + AES-256-GCM).
+* **Algorithm**: Envelope encryption with AES-256-GCM. The DEK is wrapped by a KEK that is established in one of two ways:
+    * **Device locked / before first unlock**: ECDH P-521 against a cached public key + HKDF-SHA512 with a random per-file salt (envelope `0x02`).
+    * **Device unlocked** (default mode `SYMMETRIC_AFTER_UNLOCK`): the DEK is wrapped with AES-256-GCM by an `UnlockedDeviceRequired` AES-256 key inside Android Keystore (envelope `0x03`). The DEK passes through keystore2 and the KeyMint HAL, so leftovers in those OS processes are possible until the OS zeroizes them.
+    * Optional mode `ECDH_ONLY`: every file uses envelope `0x02`, also while unlocked, and nothing is re-wrapped. Keystore never receives a DEK, but the symmetric re-encryption of FDP_DAR_EXT.2.4 is not performed.
 * **Compliance Features**:
-    * **FCS_CKM_EXT.4 (Key Destruction)**: Explicitly zeroes out (overwrites) plain-text DEKs and shared secrets in volatile memory immediately after use via `finally` blocks, and flushes residual Keystore Binder IPC buffers. Standard high-level libraries often rely on Garbage Collection, which is insufficient for PP compliance.
-    * **FDP_DAR_EXT.2 (Locked State Operation / Data at Rest)**: Fully and correctly implemented. Supports encryption even when the device is locked (AFU/BFU) by leveraging a cached public key configuration, while keeping the private key securely hardware-backed in the TEE. It also includes an automatic `FDP_DAR_EXT.2.4` sweep-and-rewrap mechanism that transitions files encrypted via asymmetric keys back to a more efficient symmetric encryption as soon as the device is unlocked.
+    * **FCS_CKM_EXT.4 (Key Destruction)**: Explicitly zeroes out (overwrites) plain-text DEKs, KEKs and shared secrets in volatile memory immediately after use via `finally` blocks. As a workaround for missing zeroization in keystore2 / the KeyMint HAL, each Keystore operation that returns secret material is followed by dummy operations that overwrite the leftover response buffers. Standard high-level libraries often rely on Garbage Collection, which is insufficient for PP compliance.
+    * **FDP_DAR_EXT.2 (Locked State Operation / Data at Rest)**: Fully and correctly implemented. Supports encryption even when the device is locked (AFU/BFU) by leveraging a cached public key configuration, while keeping the private key securely hardware-backed in the TEE. It also includes `FDP_DAR_EXT.2.4` re-wrapping: after unlock, files written while locked are moved to the symmetric envelope by a directory sweep, or automatically when the file is first read (`rewrapOnRead`, enabled by default).
     * **FCS_CKM_EXT.2 (Key Generation)**: Uses `SecureRandom` for generating ephemeral Data Encryption Keys (DEKs).
     * **FCS_STG_EXT.2 (Key Storage)**: Implements Envelope Encryption where DEKs are wrapped by a TEE-backed Key Encryption Key (KEK).
 
@@ -29,7 +32,9 @@ Unlike standard high-level wrappers, our `RawHybridKeyProvider` uses raw JCA pri
 
 #### `RawHybridKeyProvider` (Compliant)
 - **Strategy**: A robust two-tier envelope encryption designed for Common Criteria evaluation.
-- **KEK (Key-Encrypting Key)**: An `EC` (Elliptic Curve) key pair stored securely in the `AndroidKeyStore` with `unlockedDeviceRequired`.
+- **Long-term keys** (both in `AndroidKeyStore`): an `EC` P-521 key pair for key agreement (`unlockedDeviceRequired`, default `true`) and an AES-256-GCM wrapping key (always `unlockedDeviceRequired`; not created in `ECDH_ONLY`).
+- **KEK (Key-Encrypting Key)**: for `0x02`, a per-file 256-bit key derived from the ECDH shared secret with HKDF-SHA512 and a random salt; for `0x03`, the AES-256 key inside Keystore.
+- **Envelope identifiers** (first byte after the `EHBR` header): `0x02` asymmetric ECDH (locked writes; every write in `ECDH_ONLY`), `0x03` symmetric Keystore AES-GCM (unlocked writes and re-wrapped files). Other values, including layouts of earlier development versions, are rejected.
 - **DEK (Data-Encapsulating Key)**: An ephemeral `AES-256-GCM` key generated via `SecureRandom` for each file.
 - **Lock-State Behavior**:
     - **Encryption**: Supported in locked state. Uses a pre-shared/cached Public Key to wrap the ephemeral DEK without accessing the Keystore.
@@ -152,7 +157,7 @@ Check the log output for the following verification points:
 Verifies normal encryption and decryption when the device is unlocked.
 
 1. Tap **Test File**
-2. Tap **Check Status** — file should show `Symmetric 0x02`
+2. Tap **Check Status** — file should show `Symmetric 0x03`
 3. Tap the file entry to decrypt and verify the plaintext
 
 ### 2. Asymmetric Encrypt → Sweep → Symmetric Decrypt
@@ -161,7 +166,7 @@ Verifies that files encrypted while locked are re-wrapped to symmetric after unl
 
 1. Tap **Lock & Test** (device will lock and encrypt with asymmetric key)
 2. Unlock the device and return to the app
-3. Tap **Check Status** — file should show `Symmetric 0x02` (sweep ran automatically on unlock)
+3. Tap **Check Status** — file should show `Symmetric 0x03` (sweep ran automatically on unlock)
 4. Tap the file entry to decrypt and verify the plaintext
 
 ### 3. Asymmetric Encrypt → Asymmetric Decrypt (Sweep Disabled)
@@ -172,7 +177,7 @@ Verifies that asymmetric-encrypted files remain unchanged and can still be decry
 2. Uncheck **Enable DAR_EXT.2.4 sweep**
 3. Tap **Lock & Test** (device will lock and encrypt with asymmetric key)
 4. Unlock the device and return to the app
-5. Tap **Check Status** — file should show `Asymmetric 0x01` (sweep is disabled)
+5. Tap **Check Status** — file should show `Asymmetric 0x02` (sweep is disabled; in this demo, re-wrap on read is disabled together with the sweep)
 6. Tap the file entry to decrypt and verify the plaintext
 
 

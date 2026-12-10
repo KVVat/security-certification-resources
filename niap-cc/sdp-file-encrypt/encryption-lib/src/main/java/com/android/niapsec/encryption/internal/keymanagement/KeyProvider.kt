@@ -42,6 +42,21 @@ interface KeyProvider {
     fun isSymmetricallyWrapped(encryptedDek: ByteArray): Boolean
 
     /**
+     * [FDP_DAR_EXT.2.4] Re-wrap on read: returns true if a file whose envelope starts with
+     * [formatByte] (the first byte after the provider header) should be re-wrapped to the
+     * provider's unlocked-only symmetric format before it is read. This is the case for data
+     * received while the device was locked, when it is opened after unlock. Providers that do not
+     * support re-wrapping return false (default).
+     */
+    fun shouldRewrapOnRead(formatByte: Byte): Boolean = false
+
+    /**
+     * Returns true if a file whose envelope starts with [formatByte] still has to be re-wrapped to
+     * the provider's symmetric format (used by sweeps and explicit re-wraps). Default: false.
+     */
+    fun needsRewrap(formatByte: Byte): Boolean = false
+
+    /**
      * Destroys all cryptographic material associated with this provider.
      */
     fun destroy()

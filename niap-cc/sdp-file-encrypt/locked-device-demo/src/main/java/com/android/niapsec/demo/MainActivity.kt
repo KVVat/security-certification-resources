@@ -138,7 +138,12 @@ class MainActivity : ComponentActivity() {
     private val rawHybridManager: EncryptionManager
         get() {
             if (_rawHybridManager == null) {
-                _rawHybridManager = EncryptionManager(this, rawHybridFileKeyUri, providerType = KeyProviderType.RAW_HYBRID, unlockedDeviceRequired = true)
+                // Re-wrap on read follows the DAR_EXT.2.4 sweep toggle, so that "sweep disabled"
+                // still demonstrates files staying in the locked-state (asymmetric) envelope.
+                _rawHybridManager = EncryptionManager(
+                    this, rawHybridFileKeyUri, providerType = KeyProviderType.RAW_HYBRID,
+                    unlockedDeviceRequired = true, rewrapOnRead = sweepEnabled.value
+                )
             }
             return _rawHybridManager!!
         }
@@ -435,6 +440,8 @@ class MainActivity : ComponentActivity() {
     private fun toggleSweep(enabled: Boolean) {
         sweepEnabled.value = enabled
         prefs.edit().putBoolean(KEY_SWEEP_ENABLED, enabled).apply()
+        // Recreate the RawHybrid manager so that its rewrapOnRead setting follows the toggle.
+        _rawHybridManager = null
     }
 
     private fun toggleLog(enabled: Boolean) {
@@ -466,8 +473,8 @@ class MainActivity : ComponentActivity() {
                 "EHBT" -> "Tink Hybrid"
                 "ERAW" -> "JCA Raw"
                 "EHBR" -> when (magic) {
-                    0x01 -> "JCA RawHybrid (Asymmetric 0x01)"
-                    0x02 -> "JCA RawHybrid (Symmetric 0x02)"
+                    0x02 -> "JCA RawHybrid (Asymmetric 0x02)"
+                    0x03 -> "JCA RawHybrid (Symmetric 0x03)"
                     else -> "JCA RawHybrid (Unknown)"
                 }
                 else -> "Unknown Header: $header"
@@ -488,8 +495,8 @@ class MainActivity : ComponentActivity() {
         ) {
             val icon: ImageVector = if (isFile) {
                 when {
-                    result.message.contains("0x01") -> Icons.Default.LockOpen
-                    result.message.contains("0x02") -> Icons.Default.Lock
+                    result.message.contains("Asymmetric") -> Icons.Default.LockOpen
+                    result.message.contains("Symmetric") -> Icons.Default.Lock
                     else -> Icons.Default.Description
                 }
             } else {
@@ -497,7 +504,7 @@ class MainActivity : ComponentActivity() {
             }
 
             val iconColor = if (isFile) {
-                if (result.message.contains("0x02")) Color(0xFF4CAF50) else MaterialTheme.colorScheme.primary
+                if (result.message.contains("Symmetric 0x03")) Color(0xFF4CAF50) else MaterialTheme.colorScheme.primary
             } else {
                 if (result.passed) Color.Green else Color.Red
             }

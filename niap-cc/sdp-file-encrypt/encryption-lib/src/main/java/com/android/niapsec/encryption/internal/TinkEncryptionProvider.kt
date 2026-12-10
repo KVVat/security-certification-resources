@@ -26,12 +26,26 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.GeneralSecurityException
+import java.util.UUID
 
 class TinkEncryptionProvider(
     private val context: Context,
     val keyProvider: KeyProvider,
-    private val providerHeader: ByteArray // [MDFPP] 4-byte Magic Header: ERAW, EHBT, or EHBR
+    private val providerHeader: ByteArray, // [MDFPP] 4-byte Magic Header: ERAW, EHBT, or EHBR
+    /**
+     * [FDP_DAR_EXT.2.4] When true (default), [decrypt] and [decryptStream] first re-wrap files
+     * that were written while the device was locked to the symmetric unlocked-only format, if the
+     * device is unlocked and the provider re-wraps at all. Strings are never re-wrapped.
+     */
+    private val rewrapOnRead: Boolean = true
 ) : EncryptionProvider {
+
+    private companion object {
+        const val TAG = "TinkEncryptionProvider"
+    }
+
+    /** Serializes re-wrap file replacements (sweep, explicit re-wrap and re-wrap on read). */
+    private val rewrapLock = Any()
 
     // --- File Operations (In-Memory, Zeroizing) ---
 
@@ -70,6 +84,7 @@ class TinkEncryptionProvider(
     }
 
     override fun decrypt(file: File): InputStream {
+        rewrapBeforeReadIfNeeded(file)
         val fileInputStream = FileInputStream(file)
         try {
             val header = ByteArray(providerHeader.size)
@@ -101,6 +116,7 @@ class TinkEncryptionProvider(
 
     override fun decryptStream(file: File): InputStream {
         val streamingAead = keyProvider.getStreamingAead() ?: throw UnsupportedOperationException("Streaming not supported")
+        rewrapBeforeReadIfNeeded(file)
         val fileInputStream = FileInputStream(file)
         try {
             val header = ByteArray(providerHeader.size)
@@ -145,37 +161,76 @@ class TinkEncryptionProvider(
         if (!file.exists() || !file.isFile) return false
 
         return try {
-            val fileBytes = file.readBytes()
-            if (fileBytes.size <= providerHeader.size) return false
+            synchronized(rewrapLock) {
+                val fileBytes = file.readBytes()
+                if (fileBytes.size <= providerHeader.size) return false
 
-            val header = fileBytes.copyOfRange(0, providerHeader.size)
-            val actualCiphertext = fileBytes.copyOfRange(providerHeader.size, fileBytes.size)
+                val header = fileBytes.copyOfRange(0, providerHeader.size)
+                val actualCiphertext = fileBytes.copyOfRange(providerHeader.size, fileBytes.size)
 
-            if (!header.contentEquals(providerHeader)) return false
+                if (!header.contentEquals(providerHeader)) return false
 
-            if (keyProvider.isSymmetricallyWrapped(actualCiphertext)) {
-                return true
-            }
-
-            val newCiphertext = keyProvider.rewrapKeyToSymmetricUdr(actualCiphertext)
-            val tmpFile = File(file.parentFile, "${file.name}.rewrap.tmp")
-            try {
-                tmpFile.writeBytes(providerHeader + newCiphertext)
-                if (!tmpFile.renameTo(file)) {
-                    file.writeBytes(providerHeader + newCiphertext)
+                // Checked under the lock, so a concurrent re-wrap of the same file is a no-op.
+                if (!keyProvider.needsRewrap(actualCiphertext[0])) {
+                    return keyProvider.isSymmetricallyWrapped(actualCiphertext)
                 }
-            } finally {
-                if (tmpFile.exists()) {
-                    tmpFile.delete()
+
+                val newCiphertext = keyProvider.rewrapKeyToSymmetricUdr(actualCiphertext)
+                // Unique temp name in the same directory: the rename is an atomic replace.
+                val tmpFile = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.rewrap.tmp")
+                try {
+                    tmpFile.writeBytes(providerHeader + newCiphertext)
+                    if (!tmpFile.renameTo(file)) {
+                        Log.w(TAG, "Atomic rename failed; rewriting in place: ${file.name}")
+                        file.writeBytes(providerHeader + newCiphertext)
+                    }
+                } finally {
+                    if (tmpFile.exists()) {
+                        tmpFile.delete()
+                    }
                 }
+                true
             }
-            true
         } catch (e: NotImplementedError) {
-            Log.d("TinkEncryptionProvider", "Rewrap not supported by current KeyProvider")
+            Log.d(TAG, "Rewrap not supported by current KeyProvider")
             false
         } catch (e: Exception) {
-            Log.e("TinkEncryptionProvider", "Failed to rewrap file: $path", e)
+            Log.e(TAG, "Failed to rewrap file: $path", e)
             false
+        }
+    }
+
+    /**
+     * [FDP_DAR_EXT.2.4] Re-wrap on read. If [file] was written while the device was locked and
+     * the device is now unlocked, its DEK wrapping is migrated to the symmetric unlocked-only
+     * format before the file is decrypted. This is best effort: on any
+     * failure the file is left as it is and the read uses the original envelope.
+     */
+    private fun rewrapBeforeReadIfNeeded(file: File) {
+        if (!rewrapOnRead) return
+        try {
+            val formatByte = peekFormatByte(file) ?: return
+            if (!keyProvider.shouldRewrapOnRead(formatByte)) return
+            if (rewrapFileKey(Uri.fromFile(file))) {
+                Log.i(TAG, "Re-wrapped on read: ${file.name}")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Re-wrap on read skipped for ${file.name}: ${e.message}")
+        }
+    }
+
+    /** Returns the envelope format byte right after the provider header, or null if the header does not match. */
+    private fun peekFormatByte(file: File): Byte? {
+        FileInputStream(file).use { input ->
+            val head = ByteArray(providerHeader.size + 1)
+            var read = 0
+            while (read < head.size) {
+                val n = input.read(head, read, head.size - read)
+                if (n < 0) return null
+                read += n
+            }
+            if (!head.copyOfRange(0, providerHeader.size).contentEquals(providerHeader)) return null
+            return head[providerHeader.size]
         }
     }
 
@@ -193,7 +248,7 @@ class TinkEncryptionProvider(
                     if (fileBytes.size > providerHeader.size) {
                         val header = fileBytes.copyOfRange(0, providerHeader.size)
                         val actualCiphertext = fileBytes.copyOfRange(providerHeader.size, fileBytes.size)
-                        if (header.contentEquals(providerHeader) && !keyProvider.isSymmetricallyWrapped(actualCiphertext)) {
+                        if (header.contentEquals(providerHeader) && keyProvider.needsRewrap(actualCiphertext[0])) {
                             if (rewrapFileKey(Uri.fromFile(file))) {
                                 rewrappedCount++
                             }
@@ -202,7 +257,7 @@ class TinkEncryptionProvider(
                 } catch (e: NotImplementedError) {
                     return 0
                 } catch (e: Exception) {
-                    Log.w("TinkEncryptionProvider", "Sweep skipped file: ${file.name}", e)
+                    Log.w(TAG, "Sweep skipped file: ${file.name}", e)
                 }
             }
         }

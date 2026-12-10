@@ -181,13 +181,14 @@ class EncryptionManagerTest {
 
     @Test
     fun testRawHybridProvider_encryptUsesSymmetricWhenUnlocked() {
+        assumeTrue("Device must be unlocked", !keyguardManager.isDeviceLocked)
         val encryptionManager = createManager(KeyProviderType.RAW_HYBRID)
-        val originalText = "Asserting symmetric magic byte (Solution 1)"
+        val originalText = "Asserting symmetric envelope format byte (0x03)"
         val ciphertextBase64 = encryptionManager.encryptToString(originalText)
         
         val ciphertextBytes = android.util.Base64.decode(ciphertextBase64, android.util.Base64.DEFAULT)
         
-        // Assert first byte is 0x02 (MAGIC_BYTE_SYMMETRIC) after skipping the 4-byte provider header ("EHBR")
-        assertEquals("Ciphertext should start with 0x02 representing symmetric encryption (no fallback)", 0x02.toByte(), ciphertextBytes[4])
+        // Assert the envelope format byte is 0x03 (FORMAT_SYM_V2_HMAC_KDF) after skipping the 4-byte provider header ("EHBR")
+        assertEquals("Ciphertext should use the 0x03 symmetric envelope (no fallback)", 0x03.toByte(), ciphertextBytes[4])
     }
 }
