@@ -63,10 +63,12 @@ Accordingly, `cert-lib` selects its protocol behavior dynamically based on wheth
 | **How the OCSP staple is read** | Extracted from the plaintext TLS 1.2 `CertificateStatus` handshake message on the wire (`SSLSocket`). | Read from the session via the public `javax.net.ssl.ExtendedSSLSession.getStatusResponses()` API. |
 | **TLS 1.3-only servers** | **Unreachable** — handshake fails with a `protocol_version` alert because TLS 1.3 is not offered. | **Reachable** (subject to NIAP cipher allowlist and valid stapled OCSP response). |
 | **Cipher suite advertisement** | Only allowlisted TLS 1.2 suites are advertised; TLS 1.3 suites (including `TLS_CHACHA20_POLY1305_SHA256`) are not advertised at all. | When TLS 1.3 is enabled, platform Conscrypt always advertises `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and `TLS_CHACHA20_POLY1305_SHA256`; `cert-lib` rejects any non-allowlisted suite selected by the server (see Section 2.4). |
+| **Supported groups offered** | Platform (Conscrypt) defaults, including `x25519`: there is no public API to change them. | **`secp256r1` and `secp384r1` only**, set with the public `SSLParameters.setNamedGroups()` API; `x25519` is not offered (r7). |
+| **Signature algorithms offered** | Platform (Conscrypt) defaults, including `rsa_pkcs1_sha1`. | Platform (Conscrypt) defaults, including `rsa_pkcs1_sha1`: Conscrypt provides no API to change them (`SSLParameters.setSignatureSchemes()` does not exist on Android 17). |
 | **`SSLEngine`-based connections** | **Fail closed** — cannot access staples without the public platform API. | Supported via `ExtendedSSLSession.getStatusResponses()`. |
 | **Revocation enforcement** | OCSP stapling only, hard-fail (no CRL or online OCSP fallback). | OCSP stapling only, hard-fail (no CRL or online OCSP fallback). |
 
-*\*API 37+ behavior still has to be verified on an Android 17 device.*
+*\*API 37+ behavior was verified on an Android 17 (API 37) device; see [RELEASE-NOTES §5](RELEASE-NOTES.md).*
 
 > **Requirement for TLS 1.3 with Mandatory OCSP Stapling on API ≤ 36:**
 > To enforce mandatory OCSP stapling with **TLS 1.3** on Android 16 (API 36) and below, the **OS-integrated (platform) version** is required, because only platform code has access to the encrypted TLS 1.3 stapled OCSP response inside the TLS stack.
@@ -101,6 +103,10 @@ To guarantee that no unapproved TLS 1.3 suite can be negotiated:
 4. On **API ≤ 36** (where TLS 1.3 is not offered), or on **API 37+** with `<enforce-tls-1-2>true</enforce-tls-1-2>`, no TLS 1.3 cipher suites appear in `ClientHello` at all.
 
 ---
+
+### 2.5 Supported Groups and Signature Algorithms in the `ClientHello`
+* **Supported groups**: On **API 37+**, `cert-lib` offers only `secp256r1` and `secp384r1` (`NiapTlsPolicy.APPROVED_NAMED_GROUPS`) in the `supported_groups` extension, using the public `SSLParameters.setNamedGroups()` API. The TLS 1.3 key share and the TLS 1.2 ECDHE curve are therefore P-256 or P-384, and `x25519` is never offered. If the platform rejects the setting or does not report it back, the connection fails closed with `SSLException`. On **API ≤ 36** there is no public API to change the groups, so the platform defaults (including `x25519`) are offered.
+* **Signature algorithms**: The `signature_algorithms` extension is always the platform (Conscrypt) default list, which includes `rsa_pkcs1_sha1`. Conscrypt provides no API for applications to change it (`SSLParameters.setSignatureSchemes()` does not exist on Android 17).
 
 ## 3. Certificate Revocation Behavior (OCSP Stapling Only)
 

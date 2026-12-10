@@ -8,13 +8,13 @@ The copy under `security-certification-resources/niap-cc/niap-android-cert-ext` 
 | Item | Value |
 |---|---|
 | Branch | `fix/tls-lab-findings` |
-| Release tag | `resubmission-2026-12-04-r6` (also recorded as `Git Commit` in `MANIFEST.txt`). It supersedes `resubmission-2026-12-04-r5` (r6 adds Android KeyChain client certificates to `validator-test-app` and small `cert-lib` cleanups that do not change TLS or X.509 behavior), `resubmission-2026-12-04-r4` (r5 removes AndroidX AppCompat from `validator-test-app`, so the packaged apps make no hidden-API accesses), `resubmission-2026-12-04-r3` (r4 makes `validator-test-app` report TLS 1.3 PSK / TLS 1.2 session resumption from the handshake, and adds `tools/tls-lab-repro/manual_servers.sh` and `docs/MANUAL-VERIFICATION.md`), `resubmission-2026-12-04-r2` (r3 adds the updated TestBed suites in agent-test) and `resubmission-2026-12-04` (which also lacks the EST/mTLS test-server stapling, the app network security config fixes and the validator-test-app interactive UI) |
+| Release tag | `resubmission-2026-12-04-r7` (also recorded as `Git Commit` in `MANIFEST.txt`). It supersedes `resubmission-2026-12-04-r6` (r7 offers only `secp256r1` and `secp384r1` as supported groups on API 37+, so `x25519` is no longer offered), `resubmission-2026-12-04-r5` (r6 adds Android KeyChain client certificates to `validator-test-app` and small `cert-lib` cleanups that do not change TLS or X.509 behavior), `resubmission-2026-12-04-r4` (r5 removes AndroidX AppCompat from `validator-test-app`, so the packaged apps make no hidden-API accesses), `resubmission-2026-12-04-r3` (r4 makes `validator-test-app` report TLS 1.3 PSK / TLS 1.2 session resumption from the handshake, and adds `tools/tls-lab-repro/manual_servers.sh` and `docs/MANUAL-VERIFICATION.md`), `resubmission-2026-12-04-r2` (r3 adds the updated TestBed suites in agent-test) and `resubmission-2026-12-04` (which also lacks the EST/mTLS test-server stapling, the app network security config fixes and the validator-test-app interactive UI) |
 | Previous submission (2026-11-19) | branch `submission/2026-11-19` (exact snapshot of the earlier package) |
 
 ## 1. Build the package (in this repository)
 
 ```bash
-git checkout resubmission-2026-12-04-r6   # or the branch head for a newer drop
+git checkout resubmission-2026-12-04-r7   # or the branch head for a newer drop
 ./tools/package-submission.sh dist/<yyyyMMdd>
 ```
 

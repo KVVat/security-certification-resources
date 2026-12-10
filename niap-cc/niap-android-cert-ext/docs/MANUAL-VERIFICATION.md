@@ -160,11 +160,16 @@ ClientHello sent by `cert-lib` on Android 17:
 |---|---|
 | `cipher_suites` | `0x1301`, `0x1302`, `0x1303` (TLS 1.3), `0xC02B`, `0xC02F`, `0xC02C`, `0xC030` (TLS 1.2) |
 | `supported_versions` | TLS 1.3, TLS 1.2 |
+| `supported_groups` | `secp256r1`, `secp384r1` (`x25519` is not offered) |
+| `key_share` | `secp256r1` |
+| `signature_algorithms` | Platform (Conscrypt) defaults: `ecdsa_secp256r1_sha256`, `rsa_pss_rsae_sha256`, `rsa_pkcs1_sha256`, `ecdsa_secp384r1_sha384`, `rsa_pss_rsae_sha384`, `rsa_pkcs1_sha384`, `rsa_pss_rsae_sha512`, `rsa_pkcs1_sha512`, `rsa_pkcs1_sha1` |
 | Other extensions | `status_request` (OCSP stapling), `extended_master_secret`, `session_ticket`, `psk_key_exchange_modes`, ... |
 
 - The platform TLS stack always offers its three TLS 1.3 suites, and an app cannot remove them through public APIs. This is why `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) still appears.
 - If a server selects `0x1303`, `cert-lib` aborts the handshake at the ServerHello (check 6).
 - For TLS 1.2, only the four allowlisted suites are offered; the TLS 1.2 ChaCha20 suites are not (check 7).
+- `cert-lib` sets the supported groups with the public `SSLParameters.setNamedGroups()` API (Android 17 and later), so the key exchange uses P-256 or P-384, never `x25519`.
+- The signature algorithms are the platform (Conscrypt) defaults. Conscrypt provides no API to change them, so `rsa_pkcs1_sha1` (`0x0201`) still appears.
 
 ### 6.3 Differences on Android 16 (API 36)
 
@@ -177,7 +182,7 @@ Android 16 has no public API for reading stapled OCSP responses, so `cert-lib` p
 | 14 | Fails: `SSLV3_ALERT_HANDSHAKE_FAILURE` |
 | 17 | Request 2: `resumed=true (TLS 1.2 session ID)` |
 
-All other checks give the same results as on Android 17. The ClientHello offers only the four TLS 1.2 suites and no TLS 1.3.
+All other checks give the same results as on Android 17. The ClientHello offers only the four TLS 1.2 suites and no TLS 1.3. Its `supported_groups` are the platform defaults (`x25519`, `secp256r1`, `secp384r1`), because Android 16 has no public API to change them.
 
 ## 7. Shortcut: the same checks with Intents (no file import)
 

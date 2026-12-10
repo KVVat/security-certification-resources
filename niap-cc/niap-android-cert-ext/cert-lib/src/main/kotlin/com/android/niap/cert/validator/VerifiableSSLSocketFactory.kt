@@ -135,17 +135,24 @@ class VerifiableSSLSocketFactory(
     }
 
     private fun applySocketPolicy(sslSocket: SSLSocket) {
-        val supportedProtos = sslSocket.supportedProtocols.toSet()
-        val targetProtos = enabledProtocols.filter { it in supportedProtos }.toTypedArray()
-        if (targetProtos.isNotEmpty()) {
-            sslSocket.enabledProtocols = targetProtos
-        }
-        if (allowedCipherSuites != null) {
-            val supportedCiphers = sslSocket.supportedCipherSuites.toSet()
-            val targetCiphers = allowedCipherSuites.filter { it in supportedCiphers }.toTypedArray()
-            if (targetCiphers.isNotEmpty()) {
-                sslSocket.enabledCipherSuites = targetCiphers
+        try {
+            val supportedProtos = sslSocket.supportedProtocols.toSet()
+            val targetProtos = enabledProtocols.filter { it in supportedProtos }.toTypedArray()
+            if (targetProtos.isNotEmpty()) {
+                sslSocket.enabledProtocols = targetProtos
             }
+            if (allowedCipherSuites != null) {
+                val supportedCiphers = sslSocket.supportedCipherSuites.toSet()
+                val targetCiphers = allowedCipherSuites.filter { it in supportedCiphers }.toTypedArray()
+                if (targetCiphers.isNotEmpty()) {
+                    sslSocket.enabledCipherSuites = targetCiphers
+                }
+            }
+            // API 37+: offer only the approved supported groups (no x25519); no-op on API <= 36.
+            NiapTlsPolicy.applyNamedGroups(sslSocket)
+        } catch (t: Throwable) {
+            runCatching { sslSocket.close() }
+            throw t
         }
     }
 }

@@ -20,9 +20,14 @@ import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.os.Build
 import android.util.Log
+import java.lang.reflect.InvocationTargetException
+import java.lang.reflect.Method
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.ExtendedSSLSession
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLParameters
+import javax.net.ssl.SSLSocket
 
 /**
  * Single source of truth for the NIAP TLS protocol and cipher suite policy.
@@ -132,6 +137,7 @@ object NiapTlsPolicy {
      */
     internal fun resetCapabilityStateForTesting() {
         overridePublicStapleApiAvailable = null
+        overrideNamedGroupsApiAvailable = null
         forceTls12WireCapture = false
         tls12FallbackWarningLogged.set(false)
     }
@@ -181,6 +187,99 @@ object NiapTlsPolicy {
     val DEFAULT_SUITE_NAMES: Array<String> = APPROVED_SUITES.map { it.name }.toTypedArray()
 
     val DEFAULT_PROTOCOLS: Array<String> = arrayOf("TLSv1.3", "TLSv1.2")
+
+    /**
+     * Supported groups offered in the ClientHello `supported_groups` extension (and used for the
+     * TLS 1.3 key share) on platforms that expose the public `SSLParameters.setNamedGroups()` API
+     * (Android API 37+). The platform default list also contains x25519, which is not one of the
+     * groups claimed for the evaluated configuration.
+     *
+     * On API <= 36 there is no public API to change the platform default groups, so the platform
+     * defaults are offered unchanged. The signature algorithms offered in the ClientHello are
+     * always the platform (Conscrypt) defaults: the platform does not provide an API to change them.
+     */
+    val APPROVED_NAMED_GROUPS: List<String> = listOf("secp256r1", "secp384r1")
+
+    @Volatile
+    internal var overrideNamedGroupsApiAvailable: Boolean? = null
+
+    private class NamedGroupsApi(val setter: Method, val getter: Method)
+
+    // Looked up on the public declaring type javax.net.ssl.SSLParameters (public SDK API on
+    // API 37+); the module compiles against an older SDK, so the methods are resolved at runtime.
+    private val detectedNamedGroupsApi: NamedGroupsApi? by lazy {
+        val api = try {
+            NamedGroupsApi(
+                setter = SSLParameters::class.java.getMethod("setNamedGroups", Array<String>::class.java),
+                getter = SSLParameters::class.java.getMethod("getNamedGroups")
+            )
+        } catch (_: NoSuchMethodException) {
+            null
+        } catch (_: LinkageError) {
+            null
+        }
+        runCatching {
+            val sdkInt = try {
+                Build.VERSION.SDK_INT
+            } catch (_: Throwable) {
+                -1
+            }
+            Log.i(
+                TAG,
+                "Platform supported-groups control: SSLParameters.setNamedGroups() " +
+                    "available=${api != null} (SDK_INT=$sdkInt)"
+            )
+        }
+        api
+    }
+
+    /**
+     * Whether the public `SSLParameters.setNamedGroups()` / `getNamedGroups()` API is available
+     * (Android API 37+). Computed once per process; injectable for unit tests.
+     */
+    val isNamedGroupsApiAvailable: Boolean
+        get() = overrideNamedGroupsApiAvailable ?: (detectedNamedGroupsApi != null)
+
+    /**
+     * Restricts the supported groups of [socket] to [APPROVED_NAMED_GROUPS] when
+     * [isNamedGroupsApiAvailable] (API 37+). On API <= 36 this is a no-op and the platform
+     * default groups remain.
+     *
+     * Fails closed: if the API is available but the platform rejects the call or does not report
+     * the restricted list back, an [SSLException] is thrown and no connection is made.
+     */
+    @Throws(SSLException::class)
+    fun applyNamedGroups(socket: SSLSocket) {
+        if (!isNamedGroupsApiAvailable) return
+        val api = detectedNamedGroupsApi ?: throw SSLException(
+            "NIAP TLS policy: SSLParameters.setNamedGroups() is not available on this platform"
+        )
+        val requested = APPROVED_NAMED_GROUPS.toTypedArray()
+        val effective: Array<*>? = try {
+            val params = socket.sslParameters
+            api.setter.invoke(params, requested)
+            socket.sslParameters = params
+            api.getter.invoke(socket.sslParameters) as Array<*>?
+        } catch (e: InvocationTargetException) {
+            val cause = e.targetException ?: e
+            throw SSLException(
+                "NIAP TLS policy: the platform rejected SSLParameters.setNamedGroups(" +
+                    "${APPROVED_NAMED_GROUPS.joinToString()}): $cause",
+                cause
+            )
+        } catch (e: ReflectiveOperationException) {
+            throw SSLException("NIAP TLS policy: SSLParameters named-groups API could not be called: $e", e)
+        } catch (e: RuntimeException) {
+            throw SSLException("NIAP TLS policy: restricting the supported groups failed: $e", e)
+        }
+        if (effective == null || effective.isEmpty() || effective.any { it !in APPROVED_NAMED_GROUPS }) {
+            throw SSLException(
+                "NIAP TLS policy: the platform did not apply the supported-groups restriction " +
+                    "(requested ${APPROVED_NAMED_GROUPS.joinToString()}, " +
+                    "platform reports ${effective?.joinToString() ?: "null"})"
+            )
+        }
+    }
 
     /**
      * Returns whether connections must be pinned to TLS 1.2 only.
