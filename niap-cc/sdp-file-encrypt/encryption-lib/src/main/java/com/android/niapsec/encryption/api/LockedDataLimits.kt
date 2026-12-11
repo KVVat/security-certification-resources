@@ -37,18 +37,23 @@ class ProtectedDataTooLargeException(val limitBytes: Long) : IOException(
  * Result of [EncryptionManager.sweepAndRewrapDirectory] with a time budget.
  *
  * @property rewrapped Files re-wrapped to the symmetric scheme by this sweep.
- * @property failed Files that needed a re-wrap but could not be re-wrapped (left unchanged; a later
- *   sweep or the first read retries them).
- * @property remaining Files that still need a re-wrap after this sweep (failed ones and those not
- *   reached before the budget ran out or the sweep stopped).
- * @property stoppedEarly True if the sweep stopped before visiting every file, because the time
- *   budget ran out or memory ran low.
+ * @property failed Files that needed a re-wrap but could not be re-wrapped for another reason than
+ *   [deferred] (left unchanged; a later sweep or the first read retries them).
+ * @property remaining Files that still need a re-wrap after this sweep (failed and deferred ones,
+ *   and those not reached before the sweep stopped).
+ * @property stoppedEarly True if the sweep stopped before visiting every file: the time budget ran
+ *   out, memory ran low, or the configured key cannot be used now (the device was locked, or with
+ *   [RawHybridKeyPolicy.UserAuthentication] the authentication timeout passed).
+ * @property deferred Files not re-wrapped because a key they need cannot be used now (see
+ *   [ProtectedDataUnavailableException]). They are re-wrapped by a sweep after the next unlock or
+ *   user authentication.
  */
 data class SweepResult(
     val rewrapped: Int,
     val failed: Int,
     val remaining: Int,
-    val stoppedEarly: Boolean
+    val stoppedEarly: Boolean,
+    val deferred: Int = 0
 )
 
 /**

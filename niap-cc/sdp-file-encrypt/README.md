@@ -32,13 +32,22 @@ Unlike standard high-level wrappers, our `RawHybridKeyProvider` uses raw JCA pri
 
 #### `RawHybridKeyProvider` (Compliant)
 - **Strategy**: A robust two-tier envelope encryption designed for Common Criteria evaluation.
-- **Long-term keys** (both in `AndroidKeyStore`): an `EC` P-521 key pair for key agreement (`unlockedDeviceRequired`, default `true`) and an AES-256-GCM wrapping key (always `unlockedDeviceRequired`; not created in `ECDH_ONLY`).
+- **Long-term keys** (both in `AndroidKeyStore`): an `EC` P-521 key pair for key agreement (`unlockedDeviceRequired`, default `true`) and an AES-256-GCM wrapping key (always `unlockedDeviceRequired`; not created in `ECDH_ONLY`). Each key policy (see below) has its own pair of keys, because Keystore key attributes cannot change after creation.
 - **KEK (Key-Encrypting Key)**: for `0x02`, a per-file 256-bit key derived from the ECDH shared secret with HKDF-SHA512 and a random salt; for `0x03`, the AES-256 key inside Keystore.
-- **Envelope identifiers** (first byte after the `EHBR` header): `0x02` asymmetric ECDH (locked writes; every write in `ECDH_ONLY`), `0x03` symmetric Keystore AES-GCM (unlocked writes and re-wrapped files). Other values, including layouts of earlier development versions, are rejected.
+- **Envelope identifiers** (first byte after the `EHBR` header): bits 5-0 identify the algorithm suite and bits 7-6 the key policy.
+    - Suite `0x02`: asymmetric ECDH (locked writes; every write in `ECDH_ONLY`). Suite `0x03`: symmetric Keystore AES-GCM (unlocked writes and re-wrapped files).
+    - Policy `00`: `UnlockedDeviceRequired` (bytes `0x02`, `0x03`; all files written before key policies existed). Policy `01`: user authentication (bytes `0x42`, `0x43`).
+    - Policy `10` is reserved, and policy `11` and suite `0x3F` are reserved as extension markers. These values, unused suites, and layouts of earlier development versions are rejected. The whole byte is authenticated (part of the AAD of the DEK wrap), so changing the policy bits makes the file unreadable.
+- **Key policy** (`EncryptionManager(keyPolicy = ...)`, FIA_UAU_EXT.1):
+    - `RawHybridKeyPolicy.UnlockedDeviceRequired` (default): the keys can be used only while the device is unlocked.
+    - `RawHybridKeyPolicy.UserAuthentication(timeoutSeconds)`: in addition, the keys can be used only within `timeoutSeconds` after the user authenticated with the device credential or a strong biometric (unlocking the device counts). Needs a secure lock screen.
+    - Writing never needs the authentication: without it, data is written in the asymmetric envelope (`0x42`) and re-wrapped to `0x43` later.
+    - Files of the other policy stay readable and are moved to the configured policy by the next re-wrap (sweep or read). Both policies' conditions apply during that move.
+    - Reading data whose key cannot be used now throws `ProtectedDataUnavailableException` with the reason `LOCKED` (retry after unlock) or `AUTHENTICATION_REQUIRED` (let the user authenticate, for example with `BiometricPrompt` allowing the device credential, then retry). Sweeps report such files in `SweepResult.deferred`, and stop when the configured key cannot be used now.
 - **DEK (Data-Encapsulating Key)**: An ephemeral `AES-256-GCM` key generated via `SecureRandom` for each file.
 - **Lock-State Behavior**:
     - **Encryption**: Supported in locked state. Uses a pre-shared/cached Public Key to wrap the ephemeral DEK without accessing the Keystore.
-    - **Decryption**: Fails securely when locked. Requires user authentication to access the Private Key in the TEE for unwrapping.
+    - **Decryption**: Fails securely when locked (`ProtectedDataUnavailableException`, reason `LOCKED`). Requires the device to be unlocked (and, with the user-authentication policy, a recent authentication) to use the private key in the TEE for unwrapping.
 - **Memory Safety**: Implements explicit zeroization of sensitive byte arrays immediately after use.
 
 #### `HybridKeyProvider` (Tink Standard)
@@ -60,6 +69,7 @@ Unlike standard high-level wrappers, our `RawHybridKeyProvider` uses raw JCA pri
 ### Current Limitations
 - **Android 12 (API 31) or later** (`minSdk = 31`): `RAW_HYBRID` uses Android Keystore key agreement (`KeyProperties.PURPOSE_AGREE_KEY`).
 - **Size of one file (in-memory limit)**: `encryptToFile` and `encryptToFileStream` both encrypt the whole file with one AES-GCM operation at `close()`, so the plaintext is held in memory until then (at the peak, about 7 times its size for `encryptToFile` and about 4 times for `encryptToFileStream`). A write larger than `maxBufferedPlaintextBytes` (an `EncryptionManager` parameter; default 1/16 of the app's Java heap limit and at least 4 MB, which is 16 MB with the common 256 MB limit) throws `ProtectedDataTooLargeException` and leaves no file, instead of running the app out of memory. This also applies to data received while the device is locked: an app can postpone such a download until the device is unlocked. Reading (`decryptFromFile`, `decryptFromFileStream`) also holds the whole file in memory. Segment-based streaming with constant memory is planned.
+- **User-authentication key policy**: only timeout-based authentication (at least 1 second) is supported, not authentication for every operation, so that sweeps can process many files after one authentication. The timeout is fixed when the keys are created. Removing the secure lock screen invalidates the keys of this policy (Android behavior): their files can no longer be read, and `EncryptionManager` cannot be created with this policy until a secure lock screen is set again. `ECDH_ONLY` never re-wraps, so it does not move files between policies.
 - **Re-wrap cost**: re-wrapping a file written while locked takes about one second, because of the Keystore residue workaround (the re-wrap itself streams the file and needs little memory). `sweepAndRewrapDirectory(dir, maxDurationMs)` processes a large backlog over several sweeps, and files opened in between are re-wrapped on read. `pendingRewrap(dir)` reports the files that are left, for example as a quota for data received while locked.
 - **Memory residue in OS components**: the workaround for keystore2 and the KeyMint HAL overwrites leftover buffers but cannot guarantee that none remain; a complete fix needs changes in the OS. Copies that the platform makes in the app's Java heap (inside the Keystore JCA provider) are released by an explicit garbage collection that the library runs about one second after each key operation.
 

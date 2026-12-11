@@ -45,6 +45,18 @@ import java.io.OutputStream
  *   [encryptToFileStream] holds in memory (both encrypt the whole file at `close()`, using several
  *   times its size at the peak). A larger write throws [ProtectedDataTooLargeException] and leaves
  *   no file, instead of running the app out of memory. Default: [defaultMaxBufferedPlaintextBytes].
+ * @param keyPolicy RAW_HYBRID only (FIA_UAU_EXT.1): when its keys can be used.
+ *   [RawHybridKeyPolicy.UnlockedDeviceRequired] (default) needs the device to be unlocked.
+ *   [RawHybridKeyPolicy.UserAuthentication] also needs a user authentication (device credential or
+ *   strong biometric; unlocking the device counts) within its timeout, and a secure lock screen
+ *   (otherwise this constructor throws). Writing never needs the authentication: without it, data is
+ *   written in the asymmetric envelope and re-wrapped later. Files of the other policy stay readable
+ *   and are moved to the configured policy by the next re-wrap.
+ *
+ * Reading or re-wrapping data whose key cannot be used now throws
+ * [ProtectedDataUnavailableException]: [ProtectedDataUnavailableException.Reason.LOCKED] (wait for
+ * the next unlock) or [ProtectedDataUnavailableException.Reason.AUTHENTICATION_REQUIRED] (let the
+ * user authenticate, for example with `BiometricPrompt` allowing the device credential, then retry).
  */
 class EncryptionManager(
     context: Context,
@@ -56,6 +68,7 @@ class EncryptionManager(
     rewrapOnRead: Boolean = true,
     envelopeMode: RawHybridEnvelopeMode = RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK,
     maxBufferedPlaintextBytes: Long = defaultMaxBufferedPlaintextBytes(),
+    keyPolicy: RawHybridKeyPolicy = RawHybridKeyPolicy.UnlockedDeviceRequired,
     private val encryptionProvider: EncryptionProvider = TinkEncryptionProvider(context,
         when (providerType) {
             KeyProviderType.RAW ->
@@ -63,7 +76,7 @@ class EncryptionManager(
             KeyProviderType.HYBRID ->
                 HybridKeyProvider(context, masterKeyUri, unlockedDeviceRequired, "tink_keyset_${masterKeyUri.replace("android-keystore://", "")}")
             KeyProviderType.RAW_HYBRID ->
-                RawHybridKeyProvider(context, masterKeyUri, unlockedDeviceRequired, "tink_keyset_${masterKeyUri.replace("android-keystore://", "")}", lockStatePollCount, lockStatePollIntervalMs, envelopeMode)
+                RawHybridKeyProvider(context, masterKeyUri, unlockedDeviceRequired, "tink_keyset_${masterKeyUri.replace("android-keystore://", "")}", lockStatePollCount, lockStatePollIntervalMs, envelopeMode, keyPolicy)
             KeyProviderType.NONE ->
                 NoOpKeyProvider()
         },
@@ -197,7 +210,10 @@ class EncryptionManager(
      * Only the envelope header is rebuilt; the content is copied unchanged through a small buffer,
      * so memory use does not depend on the file size (a temporary copy of the file is written in
      * the same directory and atomically renamed over it).
-     * Requires the device to be unlocked. Returns true if the file is (now) symmetrically wrapped.
+     * Requires the device to be unlocked. Returns true if the file is (now) symmetrically wrapped
+     * with the configured key policy. Returns false, leaving the file unchanged, if it cannot be
+     * re-wrapped now: for example while the device is locked or, with
+     * [RawHybridKeyPolicy.UserAuthentication], without a recent user authentication.
      */
     fun rewrapFileKey(file: File): Boolean {
         return encryptionProvider.rewrapFileKey(android.net.Uri.fromFile(file))
@@ -228,7 +244,9 @@ class EncryptionManager(
      * Keystore residue workaround, so a large backlog (for example after many messages arrived
      * while the device was locked) can be processed over several sweeps; a file that is opened in
      * between is re-wrapped on read. The sweep also stops, instead of crashing, if memory runs out.
-     * Files that cannot be re-wrapped are left unchanged and retried by a later sweep.
+     * Files that cannot be re-wrapped are left unchanged and retried by a later sweep. Files whose
+     * key cannot be used now are counted in [SweepResult.deferred]; the sweep stops when the key of
+     * the configured policy cannot be used now (run it right after unlock or user authentication).
      */
     fun sweepAndRewrapDirectory(targetDir: File, maxDurationMs: Long): SweepResult {
         return encryptionProvider.sweepAndRewrapDirectory(targetDir, maxDurationMs)

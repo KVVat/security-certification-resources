@@ -22,7 +22,9 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.android.niapsec.encryption.api.EncryptionManager
 import com.android.niapsec.encryption.api.KeyProviderType
+import com.android.niapsec.encryption.api.ProtectedDataUnavailableException
 import com.android.niapsec.encryption.api.RawHybridEnvelopeMode
+import com.android.niapsec.encryption.api.RawHybridKeyPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -40,6 +42,9 @@ import java.io.File
  *   1. device unlocked:  -e realLock true -e class ...RawHybridRealLockStateTest#step1_prepareWhileUnlocked
  *   2. device locked:    -e realLock true -e class ...RawHybridRealLockStateTest#step2_writeAndReadWhileLocked
  *   3. device unlocked:  -e realLock true -e class ...RawHybridRealLockStateTest#step3_readAfterUnlock
+ *
+ * Run step 3 within 5 minutes of the unlock: the user-authentication key policy case
+ * ([RawHybridKeyPolicy.UserAuthentication], 300 s) counts the unlock as the authentication.
  */
 @RunWith(AndroidJUnit4::class)
 class RawHybridRealLockStateTest {
@@ -48,6 +53,8 @@ class RawHybridRealLockStateTest {
         private const val TAG = "RawHybridRealLock"
         private const val ALIAS_SYMMETRIC_MODE = "real_lock_symmetric_mode"
         private const val ALIAS_ECDH_ONLY = "real_lock_ecdh_only"
+        private const val ALIAS_USER_AUTH = "real_lock_user_auth"
+        private val USER_AUTH_POLICY = RawHybridKeyPolicy.UserAuthentication(300)
         private const val FORMAT_OFFSET = 4
         private const val STATE_FILE = "step1_done"
     }
@@ -59,15 +66,23 @@ class RawHybridRealLockStateTest {
     private fun requireHostDriven() =
         assumeTrue("Host-driven test (-e realLock true)", InstrumentationRegistry.getArguments().getString("realLock") == "true")
 
-    private fun manager(alias: String, mode: RawHybridEnvelopeMode) = EncryptionManager(
+    private fun manager(
+        alias: String,
+        mode: RawHybridEnvelopeMode,
+        policy: RawHybridKeyPolicy = RawHybridKeyPolicy.UnlockedDeviceRequired
+    ) = EncryptionManager(
         context = context,
         masterKeyUri = "android-keystore://$alias",
         providerType = KeyProviderType.RAW_HYBRID,
         unlockedDeviceRequired = true,
         lockStatePollCount = 1,
         lockStatePollIntervalMs = 0L,
-        envelopeMode = mode
+        envelopeMode = mode,
+        keyPolicy = policy
     )
+
+    private fun userAuthManager() =
+        manager(ALIAS_USER_AUTH, RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK, USER_AUTH_POLICY)
 
     private fun formatOf(name: String): Int = File(dir, name).readBytes()[FORMAT_OFFSET].toInt()
     private fun write(m: EncryptionManager, name: String, text: String) =
@@ -75,12 +90,14 @@ class RawHybridRealLockStateTest {
     private fun read(m: EncryptionManager, name: String): String =
         m.decryptFromFile(File(dir, name)).use { it.reader(Charsets.UTF_8).readText() }
 
+    /** Reading while locked must fail with [ProtectedDataUnavailableException.Reason.LOCKED], whatever the key policy. */
     private fun assertReadFails(m: EncryptionManager, name: String) {
         try {
             read(m, name)
             fail("$name must not be readable while the device is locked")
-        } catch (expected: Exception) {
-            Log.i(TAG, "$name not readable while locked: ${expected.javaClass.simpleName}: ${expected.message}")
+        } catch (expected: ProtectedDataUnavailableException) {
+            Log.i(TAG, "$name not readable while locked: ${expected.reason}, cause ${expected.cause}")
+            assertEquals(ProtectedDataUnavailableException.Reason.LOCKED, expected.reason)
         }
     }
 
@@ -90,10 +107,12 @@ class RawHybridRealLockStateTest {
         assumeTrue("Run step 1 with the device unlocked", !keyguard.isDeviceLocked)
         manager(ALIAS_SYMMETRIC_MODE, RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK).destroy()
         manager(ALIAS_ECDH_ONLY, RawHybridEnvelopeMode.ECDH_ONLY).destroy()
+        userAuthManager().destroy()
         dir.deleteRecursively()
         // Creates the keys while unlocked and writes one file per mode.
         val sym = manager(ALIAS_SYMMETRIC_MODE, RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK)
         val ecdh = manager(ALIAS_ECDH_ONLY, RawHybridEnvelopeMode.ECDH_ONLY)
+        userAuthManager() // creates the policy 01 keys while unlocked
         write(sym, "sym_written_unlocked.enc", "symmetric mode, written while unlocked")
         write(ecdh, "ecdh_written_unlocked.enc", "ecdh only, written while unlocked")
         assertEquals(0x03, formatOf("sym_written_unlocked.enc"))
@@ -124,6 +143,17 @@ class RawHybridRealLockStateTest {
         assertEquals(0x03, formatOf("sym_written_unlocked.enc"))
         assertEquals(0, sym.sweepAndRewrapDirectory(dir))
         assertEquals(0x02, formatOf("sym_written_locked.enc"))
+
+        // User-authentication policy: written while locked as 0x42; locked is reported before authentication.
+        val auth = userAuthManager()
+        write(auth, "auth_written_locked.enc", "user-auth policy, written while locked")
+        assertEquals(0x42, formatOf("auth_written_locked.enc"))
+        assertReadFails(auth, "auth_written_locked.enc")
+        val r = auth.sweepAndRewrapDirectory(dir, 0L)
+        Log.i(TAG, "Sweep while locked (policy 01): $r")
+        assertEquals(0, r.rewrapped)
+        assertTrue("The sweep stops while locked", r.stoppedEarly)
+        assertEquals(0x42, formatOf("auth_written_locked.enc"))
     }
 
     @Test
@@ -133,7 +163,13 @@ class RawHybridRealLockStateTest {
         assumeTrue("Run steps 1 and 2 first", File(dir, "sym_written_locked.enc").exists())
         val sym = manager(ALIAS_SYMMETRIC_MODE, RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK)
         val ecdh = manager(ALIAS_ECDH_ONLY, RawHybridEnvelopeMode.ECDH_ONLY)
+        val auth = userAuthManager()
         try {
+            // The unlock counts as the user authentication: 0x42 is re-wrapped to 0x43 on read.
+            assertEquals("user-auth policy, written while locked", read(auth, "auth_written_locked.enc"))
+            assertEquals("Re-wrapped to 0x43 after unlock", 0x43, formatOf("auth_written_locked.enc"))
+            assertEquals("user-auth policy, written while locked", read(auth, "auth_written_locked.enc"))
+
             assertEquals("symmetric mode, written while locked", read(sym, "sym_written_locked.enc"))
             assertEquals("Re-wrapped to 0x03 on the first read after unlock", 0x03, formatOf("sym_written_locked.enc"))
             assertEquals("symmetric mode, written while unlocked", read(sym, "sym_written_unlocked.enc"))
@@ -145,6 +181,7 @@ class RawHybridRealLockStateTest {
         } finally {
             sym.destroy()
             ecdh.destroy()
+            auth.destroy()
             dir.deleteRecursively()
         }
     }

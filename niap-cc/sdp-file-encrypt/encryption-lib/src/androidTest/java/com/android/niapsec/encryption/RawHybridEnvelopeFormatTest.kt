@@ -255,7 +255,8 @@ class RawHybridEnvelopeFormatTest {
         val manager = createManager(newAlias(), rewrapOnRead = false)
         val good = File(testDir, "good.enc").also { lockedWrite { writeAead(manager, it, "x") } }
         val bytes = good.readBytes()
-        for (format in listOf(0x00, 0x01, 0x04, 0x7f)) {
+        // Unused and future suites, the reserved policy (10) and the extension markers (policy 11, suite 0x3F)
+        for (format in listOf(0x00, 0x01, 0x04, 0x7f, 0x3f, 0x82, 0x83, 0xc2, 0xc3)) {
             val f = File(testDir, "fmt_$format.enc")
             f.writeBytes(bytes.copyOf().also { it[FORMAT_OFFSET] = format.toByte() })
             assertRejected(manager, f, "Format byte $format")
@@ -283,7 +284,8 @@ class RawHybridEnvelopeFormatTest {
 
         assertTrue(keyStore.containsAlias(alias))
         assertTrue(keyStore.containsAlias("${alias}_aes_udr"))
-        for (suffix in listOf("_kdf_hmac", "_symmetric", "_wrapping", "_symmetric_ec")) {
+        // The user-authentication policy keys are created only by a manager configured with that policy.
+        for (suffix in listOf("_kdf_hmac", "_symmetric", "_wrapping", "_symmetric_ec", "_auth", "_aes_udr_auth")) {
             assertFalse("Alias $alias$suffix must not be created", keyStore.containsAlias("$alias$suffix"))
         }
 

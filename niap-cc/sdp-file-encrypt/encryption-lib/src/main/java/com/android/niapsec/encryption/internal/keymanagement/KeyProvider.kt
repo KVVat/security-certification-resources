@@ -15,10 +15,12 @@
 */
 package com.android.niapsec.encryption.internal.keymanagement
 
+import com.android.niapsec.encryption.api.ProtectedDataUnavailableException
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.StreamingAead
 import java.io.InputStream
 import java.io.OutputStream
+import java.security.GeneralSecurityException
 
 /**
  * A common interface for key providers, allowing different underlying key management
@@ -49,6 +51,10 @@ interface KeyProvider {
      * caller copies it unchanged. Returns false, without reading or writing anything, if the
      * provider does not support this (default); the caller then uses [rewrapKeyToSymmetricUdr].
      * Called only for envelopes for which [needsRewrap] is true.
+     *
+     * Both re-wrap methods throw [RewrapTargetUnavailableException] if the key of the target
+     * envelope cannot be used now (so every other re-wrap would fail too), and
+     * [ProtectedDataUnavailableException] if only the key of this envelope cannot be used now.
      */
     fun rewrapEnvelopeHeader(input: InputStream, output: OutputStream): Boolean = false
 
@@ -75,3 +81,12 @@ interface KeyProvider {
     fun destroy()
 }
 
+/**
+ * Thrown by a re-wrap when the key of the target envelope (the configured key policy) cannot be
+ * used now, because the device is locked or the user-authentication timeout has passed. Every other
+ * re-wrap would fail the same way, so a sweep stops and leaves the remaining files for a later one.
+ * Internal to the library: [EncryptionManager][com.android.niapsec.encryption.api.EncryptionManager]
+ * never throws it.
+ */
+internal class RewrapTargetUnavailableException(val unavailable: ProtectedDataUnavailableException) :
+    GeneralSecurityException(unavailable.message, unavailable)

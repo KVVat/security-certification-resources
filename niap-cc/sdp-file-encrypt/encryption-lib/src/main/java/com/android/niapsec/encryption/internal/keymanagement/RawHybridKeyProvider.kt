@@ -18,11 +18,15 @@ package com.android.niapsec.encryption.internal.keymanagement
 
 import android.app.KeyguardManager
 import android.content.Context
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.security.keystore.UserNotAuthenticatedException
 import android.util.Base64
 import android.util.Log
+import com.android.niapsec.encryption.api.ProtectedDataUnavailableException
 import com.android.niapsec.encryption.api.RawHybridEnvelopeMode
+import com.android.niapsec.encryption.api.RawHybridKeyPolicy
 import com.android.niapsec.encryption.internal.HeapResidueSweeper
 import com.android.niapsec.encryption.internal.ZeroizingCipherDecryptInputStream
 import com.android.niapsec.encryption.internal.ZeroizingCipherEncryptOutputStream
@@ -67,30 +71,39 @@ import javax.crypto.spec.GCMParameterSpec
  * * This class provides direct control over key material life-cycle and memory management.
  *
  * ## Envelope formats
- * The first byte after the 4-byte provider header (`EHBR`) identifies the envelope. In both
- * envelopes the content is encrypted in the app with a random per-file AES-256 DEK using
+ * The first byte after the 4-byte provider header (`EHBR`) identifies the envelope
+ * ([RawHybridFormat]): bits 5-0 are the algorithm suite and bits 7-6 the key policy. In every
+ * envelope the content is encrypted in the app with a random per-file AES-256 DEK using
  * AES-256-GCM; only the wrapping of the DEK differs.
  *
- * | Byte | Name                | Written                                       | DEK wrapping                                                                 |
- * |------|---------------------|-----------------------------------------------|------------------------------------------------------------------------------|
- * | 0x02 | [FORMAT_ASYMMETRIC] | device locked / before the first unlock (both modes); also unlocked in [RawHybridEnvelopeMode.ECDH_ONLY] | AES-256-GCM under a KEK from ECDH P-521 (software ephemeral key, DE-cached public key) + HKDF-SHA-512 with a random 32-byte salt |
- * | 0x03 | [FORMAT_SYMMETRIC]  | device unlocked; re-wrap target ([RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK] only) | AES-256-GCM by an UnlockedDeviceRequired AES-256 key inside Android Keystore |
+ * | Suite | Name                | Written                                       | DEK wrapping                                                                 |
+ * |-------|---------------------|-----------------------------------------------|------------------------------------------------------------------------------|
+ * | 0x02  | [FORMAT_ASYMMETRIC] | device locked / before the first unlock (both modes); also unlocked in [RawHybridEnvelopeMode.ECDH_ONLY] | AES-256-GCM under a KEK from ECDH P-521 (software ephemeral key, DE-cached public key) + HKDF-SHA-512 with a random 32-byte salt |
+ * | 0x03  | [FORMAT_SYMMETRIC]  | device unlocked; re-wrap target ([RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK] only) | AES-256-GCM by an UnlockedDeviceRequired AES-256 key inside Android Keystore |
  *
- * In [RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK] (default), 0x02 files are re-wrapped to 0x03
- * after unlock by a directory sweep, by [rewrapKeyToSymmetricUdr], or on the first read. Only the
- * DEK wrapping changes; the content ciphertext is kept. Other format bytes are rejected.
+ * | Policy bits | [RawHybridKeyPolicy]                      | Format bytes | Keystore keys |
+ * |-------------|-------------------------------------------|--------------|---------------|
+ * | `00`        | [RawHybridKeyPolicy.UnlockedDeviceRequired] (default) | 0x02, 0x03 | `<alias>`, `<alias>_aes_udr` |
+ * | `01`        | [RawHybridKeyPolicy.UserAuthentication]   | 0x42, 0x43   | `<alias>_auth`, `<alias>_aes_udr_auth` (also need a user authentication within the timeout) |
  *
- * Memory residue (OS layers, not fixable by the app): for 0x03 the DEK itself is sent to and
- * returned from Keystore, so it can remain in keystore2 / the KeyMint HAL until the OS zeroizes
- * those buffers. For 0x02, Keystore only returns the ECDH shared secret on read. After every
- * Keystore operation that carries secret material, the library runs a residue flush (dummy
- * operations of the same shape) to overwrite the freed buffers. Copies in the app's Java heap that
- * the library cannot zeroize (inside the Keystore JCA provider, or the software ephemeral key
- * objects) are released by one explicit GC shortly after the operation ([HeapResidueSweeper]).
+ * New envelopes use the configured policy. Files of the other policy stay readable with that
+ * policy's keys. In [RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK] (default), asymmetric files and
+ * files of the other policy are re-wrapped to the symmetric envelope of the configured policy after
+ * unlock: by a directory sweep, by [rewrapKeyToSymmetricUdr], or on the first read. Only the DEK
+ * wrapping changes; the content ciphertext is kept. Other format bytes are rejected.
+ *
+ * Memory residue (OS layers, not fixable by the app): for the symmetric envelope the DEK itself is
+ * sent to and returned from Keystore, so it can remain in keystore2 / the KeyMint HAL until the OS
+ * zeroizes those buffers. For the asymmetric envelope, Keystore only returns the ECDH shared secret
+ * on read. After every Keystore operation that carries secret material, the library runs a residue
+ * flush (dummy operations of the same shape) to overwrite the freed buffers. Copies in the app's
+ * Java heap that the library cannot zeroize (inside the Keystore JCA provider, or the software
+ * ephemeral key objects) are released by one explicit GC shortly after the operation
+ * ([HeapResidueSweeper]).
  *
  * [Compliance Note]
  * * **FCS_STG_EXT.2 (Encrypted Key Storage):**
- * - The EC P-521 key-agreement private key and the AES-256 wrapping key are generated and stored
+ * - The EC P-521 key-agreement private keys and the AES-256 wrapping keys are generated and stored
  * in Android Keystore and are never exported to the application.
  *
  * * **FCS_CKM.2/LOCKED (Key Establishment while locked):**
@@ -98,23 +111,26 @@ import javax.crypto.spec.GCMParameterSpec
  * against the DE-cached public key. The private key is not needed to encrypt.
  *
  * * **FCS_CKM_EXT.6 (Salt Generation):**
- * - Each 0x02 file gets a fresh 32-byte salt from [SecureRandom] for its KEK derivation (HKDF).
+ * - Each asymmetric file gets a fresh 32-byte salt from [SecureRandom] for its KEK derivation (HKDF).
  *
  * * **FCS_CKM_EXT.4 (Key Destruction):**
  * - DEKs, KEKs and shared secrets are overwritten with zeros in `finally` blocks right after use.
  * - Java-heap copies made outside the library are released by an explicit GC shortly after each
  * seal or unseal ([HeapResidueSweeper]).
- * - Persistent keys are destroyed with `KeyStore.deleteEntry()`. The cached public key is
- * cleared from SharedPreferences ([destroy]).
+ * - Persistent keys of both policies are destroyed with `KeyStore.deleteEntry()`. The cached public
+ * keys are cleared from SharedPreferences ([destroy]).
  *
  * * **FDP_DAR_EXT.2 (Sensitive Data Encryption):**
- * - While locked, new data is encrypted with the asymmetric scheme (0x02). In the default mode it
- * is re-wrapped with the symmetric scheme (0x03) after unlock, whose key can only be used while the
- * device is unlocked (FDP_DAR_EXT.2.4).
+ * - While locked, new data is encrypted with the asymmetric scheme. In the default mode it is
+ * re-wrapped with the symmetric scheme after unlock, whose key can only be used while the device is
+ * unlocked (FDP_DAR_EXT.2.4).
  *
- * * **FIA_UAU_EXT.1 / UnlockedDeviceRequired:**
- * - The AES wrapping key always has `setUnlockedDeviceRequired(true)`. The EC master key uses the
+ * * **FIA_UAU_EXT.1 (Authentication for Cryptographic Operation):**
+ * - The AES wrapping keys always have `setUnlockedDeviceRequired(true)`. The EC master keys use the
  * `unlockedDeviceRequired` constructor flag (default `true` in EncryptionManager).
+ * - With [RawHybridKeyPolicy.UserAuthentication], all keys of policy `01` also require a user
+ * authentication (device credential or strong biometric; unlocking counts) within the configured
+ * timeout. A key that cannot be used now is reported as [ProtectedDataUnavailableException].
  */
 class RawHybridKeyProvider(
     private val context: Context,
@@ -123,13 +139,44 @@ class RawHybridKeyProvider(
     private val keysetPrefName: String,
     private val lockStatePollCount: Int = 5,
     private val lockStatePollIntervalMs: Long = 100,
-    private val envelopeMode: RawHybridEnvelopeMode = RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK
+    private val envelopeMode: RawHybridEnvelopeMode = RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK,
+    private val keyPolicy: RawHybridKeyPolicy = RawHybridKeyPolicy.UnlockedDeviceRequired
 ) : KeyProvider {
 
     private val masterKeyAlias = masterKeyUri.removePrefix("android-keystore://")
 
-    /** AES-256-GCM key that wraps 0x03 DEKs inside Keystore (always UnlockedDeviceRequired). */
-    private val symmetricKeyAlias = "${masterKeyAlias}_aes_udr"
+    /**
+     * [FIA_UAU_EXT.1] Keystore keys and the DE public-key cache of one key policy (format byte bits
+     * 7-6). Key attributes cannot change after creation, so each policy has its own keys:
+     * policy `00` keeps the original aliases, policy `01` adds `_auth`.
+     */
+    private inner class KeySet(val policyBits: Int) {
+        private val userAuth = policyBits == RawHybridFormat.POLICY_USER_AUTH
+        /** EC P-521 key-agreement key pair (0x02 / 0x42). */
+        val ecAlias = if (userAuth) "${masterKeyAlias}_auth" else masterKeyAlias
+        /** AES-256-GCM key that wraps 0x03 / 0x43 DEKs inside Keystore (always UnlockedDeviceRequired). */
+        val aesAlias = if (userAuth) "${masterKeyAlias}_aes_udr_auth" else "${masterKeyAlias}_aes_udr"
+        /** Device-protected cache of the EC public key, for writes while locked. */
+        val publicKeyPref = if (userAuth) "${KEY_PUBLIC_KEY_PREF}_auth" else KEY_PUBLIC_KEY_PREF
+    }
+
+    private val udrKeySet = KeySet(RawHybridFormat.POLICY_UDR)
+    private val authKeySet = KeySet(RawHybridFormat.POLICY_USER_AUTH)
+
+    /** Policy bits of new envelopes, from [keyPolicy]. */
+    private val writePolicyBits = when (keyPolicy) {
+        is RawHybridKeyPolicy.UnlockedDeviceRequired -> RawHybridFormat.POLICY_UDR
+        is RawHybridKeyPolicy.UserAuthentication -> RawHybridFormat.POLICY_USER_AUTH
+    }
+
+    /** Authentication validity for creating keys of the user-authentication policy (null if not configured). */
+    private val authTimeoutSeconds: Int? = (keyPolicy as? RawHybridKeyPolicy.UserAuthentication)?.timeoutSeconds
+
+    private fun keySetFor(policyBits: Int): KeySet =
+        if (policyBits == RawHybridFormat.POLICY_USER_AUTH) authKeySet else udrKeySet
+
+    /** Keys of the configured policy, used for every new envelope and as the re-wrap target. */
+    private val writeKeySet: KeySet get() = keySetFor(writePolicyBits)
 
     private val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
     val unlockedDeviceRequired: Boolean = _unlockedDeviceRequired
@@ -160,18 +207,22 @@ class RawHybridKeyProvider(
         const val SALT_SIZE_BYTES = 32
 
         // ---- Envelope format identifiers (first byte after the provider header) ----
+        // Bits 7-6 are the key policy and bits 5-0 the algorithm suite (see RawHybridFormat).
+        // The constants below are the values with key policy 00 (UnlockedDeviceRequired only).
 
         /**
          * Asymmetric envelope: ECDH P-521 (software ephemeral key against the DE-cached public key)
          * + HKDF-SHA-512 with a random 32-byte salt stored in the header. Written while the device
          * is locked or before the first unlock (and always in [RawHybridEnvelopeMode.ECDH_ONLY]).
+         * With the user-authentication key policy the byte is 0x42.
          */
         const val FORMAT_ASYMMETRIC: Byte = 0x02
 
         /**
          * Symmetric envelope: the DEK is wrapped with AES-256-GCM by an UnlockedDeviceRequired
          * AES-256 key inside Android Keystore. Written while unlocked and used as the re-wrap target
-         * ([RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK]).
+         * ([RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK]). With the user-authentication key policy
+         * the byte is 0x43.
          */
         const val FORMAT_SYMMETRIC: Byte = 0x03
 
@@ -191,42 +242,44 @@ class RawHybridKeyProvider(
             kpg.generateKeyPair().public
         }
 
-        fun isKnownFormat(format: Byte): Boolean = format == FORMAT_ASYMMETRIC || format == FORMAT_SYMMETRIC
+        fun isKnownFormat(format: Byte): Boolean = RawHybridFormat.isKnown(format)
 
-        /** Files written while the device was locked (asymmetric, public key only). */
-        fun isLockedWriteFormat(format: Byte): Boolean = format == FORMAT_ASYMMETRIC
+        /** Files written while the device was locked (asymmetric, public key only), any key policy. */
+        fun isLockedWriteFormat(format: Byte): Boolean =
+            RawHybridFormat.isKnown(format) && RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_ASYMMETRIC
 
-        /** Files whose wrapping key can only be used while the device is unlocked. */
-        fun isUnlockedOnlyFormat(format: Byte): Boolean = format == FORMAT_SYMMETRIC
+        /** Files whose wrapping key can only be used while the device is unlocked, any key policy. */
+        fun isUnlockedOnlyFormat(format: Byte): Boolean =
+            RawHybridFormat.isKnown(format) && RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_SYMMETRIC
 
-        fun formatName(format: Byte): String = when (format) {
-            FORMAT_ASYMMETRIC -> "0x02 ASYMMETRIC (ECDH P-521)"
-            FORMAT_SYMMETRIC -> "0x03 SYMMETRIC (Keystore AES-GCM)"
-            else -> "UNSUPPORTED(0x%02x)".format(format.toInt() and 0xFF)
-        }
+        /** True if the format byte carries the user-authentication key policy (0x42, 0x43). */
+        fun isUserAuthenticationFormat(format: Byte): Boolean =
+            RawHybridFormat.isKnown(format) && RawHybridFormat.policyOf(format) == RawHybridFormat.POLICY_USER_AUTH
+
+        fun formatName(format: Byte): String = RawHybridFormat.name(format)
     }
 
     init {
-        generateAndStoreKeyPairIfNeeded()
+        generateAndStoreKeyPairIfNeeded(writeKeySet)
         if (envelopeMode == RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK) {
             try {
-                getOrCreateSymmetricKey()
+                symmetricKeyFor(writeKeySet, create = true)
             } catch (e: Exception) {
                 // For example, first use before the first unlock. Retried on the next unlocked
-                // write; until then, writes use the asymmetric format (0x02).
+                // write; until then, writes use the asymmetric format (0x02 / 0x42).
                 Log.w(TAG, "Symmetric wrapping key not available yet: ${e.message}")
             }
         }
     }
 
-    private fun generateAndStoreKeyPairIfNeeded() {
+    private fun generateAndStoreKeyPairIfNeeded(keySet: KeySet) {
 
-        if (keyStore.containsAlias(masterKeyAlias)) {
-            if (!prefs.contains(KEY_PUBLIC_KEY_PREF)) {
+        if (keyStore.containsAlias(keySet.ecAlias)) {
+            if (!prefs.contains(keySet.publicKeyPref)) {
                 try {
-                    val entry = keyStore.getEntry(masterKeyAlias, null) as? KeyStore.PrivateKeyEntry
+                    val entry = keyStore.getEntry(keySet.ecAlias, null) as? KeyStore.PrivateKeyEntry
                     entry?.certificate?.publicKey?.let { publicKey ->
-                        savePublicKey(publicKey)
+                        savePublicKey(keySet, publicKey)
                     }
                 } catch (e: Exception) {
                     // Key might be broken!, only record the log in this time.
@@ -235,8 +288,8 @@ class RawHybridKeyProvider(
         } else {
             // New key generation
             val kpg = KeyPairGenerator.getInstance(EC_KEY_ALGORITHM, ANDROID_KEYSTORE)
-            val spec = KeyGenParameterSpec.Builder(
-                masterKeyAlias,
+            val builder = KeyGenParameterSpec.Builder(
+                keySet.ecAlias,
                 KeyProperties.PURPOSE_AGREE_KEY
             )
                 .setAlgorithmParameterSpec(ECGenParameterSpec(EC_CURVE))
@@ -245,55 +298,125 @@ class RawHybridKeyProvider(
                 // * ENFORCEMENT: Configures the TSF (Android Keystore) to reject key agreement operations
                 //   if the user has not authenticated (device locked).
                 .setUnlockedDeviceRequired(unlockedDeviceRequired)
-                .build()
+            applyUserAuthentication(builder, keySet)
 
-            kpg.initialize(spec)
+            kpg.initialize(builder.build())
             val keyPair = kpg.generateKeyPair()
 
-            savePublicKey(keyPair.public)
+            savePublicKey(keySet, keyPair.public)
         }
     }
 
     /**
-     * Returns the AES-256-GCM key that wraps 0x03 DEKs inside Keystore and creates it on first use.
-     * It is always UnlockedDeviceRequired, so 0x03 data cannot be read while the device is locked,
+     * [FIA_UAU_EXT.1] Key policy 01: the key is usable only within the configured time after the
+     * user authenticated with the device credential or a strong biometric (unlocking counts).
+     * Keys of that policy can only be created while it is the configured policy.
+     */
+    private fun applyUserAuthentication(builder: KeyGenParameterSpec.Builder, keySet: KeySet) {
+        if (keySet.policyBits != RawHybridFormat.POLICY_USER_AUTH) return
+        val timeout = authTimeoutSeconds
+            ?: throw GeneralSecurityException("Keys of the user-authentication policy are missing and cannot be created under the current policy")
+        builder.setUserAuthenticationRequired(true)
+            .setUserAuthenticationParameters(timeout, KeyProperties.AUTH_DEVICE_CREDENTIAL or KeyProperties.AUTH_BIOMETRIC_STRONG)
+    }
+
+    /**
+     * Returns the AES-256-GCM key of [keySet] that wraps 0x03 / 0x43 DEKs inside Keystore; with
+     * [create] it is created on first use (only for the configured policy). It is always
+     * UnlockedDeviceRequired, so symmetric envelopes cannot be read while the device is locked,
      * whatever the master key policy.
      */
-    private fun getOrCreateSymmetricKey(): SecretKey = synchronized(symmetricKeyLock) {
-        (keyStore.getKey(symmetricKeyAlias, null) as? SecretKey)?.let { return it }
+    private fun symmetricKeyFor(keySet: KeySet, create: Boolean): SecretKey = synchronized(symmetricKeyLock) {
+        (keyStore.getKey(keySet.aesAlias, null) as? SecretKey)?.let { return it }
+        if (!create) throw GeneralSecurityException("Symmetric wrapping key not found in Keystore: ${keySet.aesAlias}")
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        keyGenerator.init(
-            KeyGenParameterSpec.Builder(symmetricKeyAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                // [FDP_DAR_EXT.2.4] ALWAYS UDR: the symmetric envelope is unlocked-only.
-                .setUnlockedDeviceRequired(true)
-                .build()
-        )
+        val builder = KeyGenParameterSpec.Builder(keySet.aesAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            // [FDP_DAR_EXT.2.4] ALWAYS UDR: the symmetric envelope is unlocked-only.
+            .setUnlockedDeviceRequired(true)
+        applyUserAuthentication(builder, keySet)
+        keyGenerator.init(builder.build())
         keyGenerator.generateKey()
     }
 
-    private fun savePublicKey(publicKey: PublicKey) {
+    private fun savePublicKey(keySet: KeySet, publicKey: PublicKey) {
         val encodedKey = Base64.encodeToString(publicKey.encoded, Base64.NO_WRAP)
-        prefs.edit().putString(KEY_PUBLIC_KEY_PREF, encodedKey).apply()
+        prefs.edit().putString(keySet.publicKeyPref, encodedKey).apply()
     }
 
-    private fun loadRecipientPublicKey(): PublicKey {
-        val encodedKey = prefs.getString(KEY_PUBLIC_KEY_PREF, null)
+    private fun loadRecipientPublicKey(keySet: KeySet): PublicKey {
+        val encodedKey = prefs.getString(keySet.publicKeyPref, null)
             ?: throw GeneralSecurityException("Master public key not found in SharedPreferences.")
         val bytes = Base64.decode(encodedKey, Base64.NO_WRAP)
         val spec = X509EncodedKeySpec(bytes)
         return KeyFactory.getInstance(EC_KEY_ALGORITHM).generatePublic(spec)
     }
 
-    private fun loadRecipientPrivateKey(): PrivateKey {
-        val entry = keyStore.getEntry(masterKeyAlias, null)
-            ?: throw GeneralSecurityException("Master key alias not found in Keystore: $masterKeyAlias")
+    private fun loadRecipientPrivateKey(keySet: KeySet): PrivateKey {
+        val entry = keyStore.getEntry(keySet.ecAlias, null)
+            ?: throw GeneralSecurityException("Master key alias not found in Keystore: ${keySet.ecAlias}")
         if (entry !is KeyStore.PrivateKeyEntry) {
-            throw GeneralSecurityException("Keystore entry is not a private key: $masterKeyAlias")
+            throw GeneralSecurityException("Keystore entry is not a private key: ${keySet.ecAlias}")
         }
         return entry.privateKey
+    }
+
+    /**
+     * Runs a Keystore operation of a key of [policyBits] and reports a key that cannot be used now
+     * as [ProtectedDataUnavailableException] (see [unavailableReason]). Other failures are rethrown
+     * unchanged.
+     */
+    private inline fun <T> keystoreCall(policyBits: Int, block: () -> T): T {
+        try {
+            return block()
+        } catch (e: GeneralSecurityException) {
+            if (e is ProtectedDataUnavailableException) throw e
+            val reason = unavailableReason(e, policyBits) ?: throw e
+            throw ProtectedDataUnavailableException(reason, e)
+        }
+    }
+
+    /**
+     * Why a Keystore operation failed because its key cannot be used now, or null for other failures.
+     * Android Keystore reports the two cases differently:
+     * - device locked (UnlockedDeviceRequired): `InvalidKeyException` caused by
+     *   `android.security.KeyStoreException` (KeyMint `DEVICE_LOCKED`, a system error that requires
+     *   user authentication);
+     * - no recent user authentication (policy `01`): `UserNotAuthenticatedException`.
+     * The current lock state decides when the error alone does not: on API 31-32, which have no
+     * public error details, and when the device locked between the operation and the check.
+     */
+    private fun unavailableReason(e: Throwable, policyBits: Int): ProtectedDataUnavailableException.Reason? {
+        var userNotAuthenticated = false
+        var deviceLockedError = false
+        var undetailedKeystoreError = false
+        var t: Throwable? = e
+        var depth = 0
+        while (t != null && depth++ < 8) {
+            if (t is UserNotAuthenticatedException) userNotAuthenticated = true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                if (t is android.security.KeyStoreException && t.requiresUserAuthentication()) {
+                    if (t.isSystemError) deviceLockedError = true else userNotAuthenticated = true
+                }
+            } else if (t.javaClass.name == "android.security.KeyStoreException") {
+                undetailedKeystoreError = true
+            }
+            t = t.cause
+        }
+        if (!userNotAuthenticated && !deviceLockedError && !undetailedKeystoreError) return null
+        val locked = isDeviceLockedNow()
+        return when {
+            deviceLockedError -> ProtectedDataUnavailableException.Reason.LOCKED
+            userNotAuthenticated -> if (policyBits == RawHybridFormat.POLICY_USER_AUTH && !locked) {
+                ProtectedDataUnavailableException.Reason.AUTHENTICATION_REQUIRED
+            } else {
+                ProtectedDataUnavailableException.Reason.LOCKED
+            }
+            locked -> ProtectedDataUnavailableException.Reason.LOCKED
+            else -> null
+        }
     }
 
     private fun newSalt(): ByteArray = ByteArray(SALT_SIZE_BYTES).also { secureRandom.nextBytes(it) }
@@ -451,47 +574,80 @@ class RawHybridKeyProvider(
     // ------------------------------------------------------------------------------------------
 
     /**
-     * [FDP_DAR_EXT.2] Uses the symmetric envelope (0x03) while unlocked in the default mode. Uses
-     * the asymmetric envelope (0x02) while locked or before the first unlock, in
-     * [RawHybridEnvelopeMode.ECDH_ONLY], or if the symmetric envelope fails.
+     * [FDP_DAR_EXT.2] Uses the symmetric envelope (0x03 / 0x43) while unlocked in the default mode.
+     * Uses the asymmetric envelope (0x02 / 0x42) while locked or before the first unlock, in
+     * [RawHybridEnvelopeMode.ECDH_ONLY], or if the symmetric envelope fails (for example when the
+     * user-authentication policy needs a new authentication). The key policy bits stay the same.
      */
     private fun sealDekForCurrentLockState(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
         if (envelopeMode == RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK && !isDeviceLockedReliably()) {
             try {
                 return sealDekSymmetric(dek, dataIv, op)
+            } catch (e: ProtectedDataUnavailableException) {
+                // Expected with the user-authentication policy after the authentication timeout.
+                Log.i(TAG, "$op: symmetric key unavailable (${e.reason}), using the asymmetric envelope")
             } catch (e: Exception) {
-                Log.w(TAG, "$op: symmetric envelope (0x03) unavailable, using asymmetric (0x02)", e)
+                Log.w(TAG, "$op: symmetric envelope unavailable, using the asymmetric one: ${e.javaClass.simpleName}")
             }
         }
         return sealDekAsymmetric(dek, dataIv, op)
     }
 
+    /** A symmetric DEK wrap that Keystore has begun ([beginSymmetricWrap]); no secret has been sent yet. */
+    private class BegunSymmetricWrap(val format: Byte, val policyBits: Int, val aesKey: SecretKey, val cipher: Cipher)
+
     /**
-     * Wraps [dek] in a new 0x03 envelope with the Keystore AES key. Needs the device unlocked (UDR).
-     * The DEK is sent to Keystore; the residue flush runs right after. [dek] is not modified.
+     * Begins wrapping a DEK in a new symmetric envelope (0x03, or 0x43 with the user-authentication
+     * policy) with the Keystore AES key of the configured policy. Keystore checks the key's
+     * conditions here (device unlocked; for 0x43 also a recent user authentication) and generates
+     * the IV. Throws [ProtectedDataUnavailableException] if the key cannot be used now. A begun wrap
+     * must be finished ([finishSymmetricWrap]) or cancelled ([cancelSymmetricWrap]).
      */
-    private fun sealDekSymmetric(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
-        val aesKey = getOrCreateSymmetricKey()
+    private fun beginSymmetricWrap(): BegunSymmetricWrap {
+        val keySet = writeKeySet
+        val format = RawHybridFormat.compose(RawHybridFormat.SUITE_SYMMETRIC, keySet.policyBits)
+        val aesKey = symmetricKeyFor(keySet, create = true)
         val wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
-        try {
+        keystoreCall(keySet.policyBits) {
             wrapCipher.init(Cipher.ENCRYPT_MODE, aesKey) // Keystore generates the IV
-            val wrapIv = wrapCipher.iv
-            wrapCipher.updateAAD(wrapAad(FORMAT_SYMMETRIC, null))
-            val wrappedDek = wrapCipher.doFinal(dek)
-            return EnvelopeHeader(FORMAT_SYMMETRIC, null, null, wrappedDek, wrapIv, dataIv)
+            wrapCipher.updateAAD(wrapAad(format, null))
+        }
+        return BegunSymmetricWrap(format, keySet.policyBits, aesKey, wrapCipher)
+    }
+
+    /**
+     * Finishes [wrap] with [dek]: the DEK is sent to Keystore, and the residue flush runs right
+     * after. [dek] is not modified.
+     */
+    private fun finishSymmetricWrap(wrap: BegunSymmetricWrap, dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
+        try {
+            val wrapIv = wrap.cipher.iv
+            val wrappedDek = keystoreCall(wrap.policyBits) { wrap.cipher.doFinal(dek) }
+            return EnvelopeHeader(wrap.format, null, null, wrappedDek, wrapIv, dataIv)
         } finally {
-            SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(FORMAT_SYMMETRIC)} =====")
-            flushKeystoreAesResidue(aesKey)
+            SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(wrap.format)} =====")
+            flushKeystoreAesResidue(wrap.aesKey)
             HeapResidueSweeper.schedule()
         }
     }
 
     /**
-     * Wraps [dek] in a new 0x02 envelope with only the DE-cached public key. Works while locked
-     * and before the first unlock, because no Keystore secret is used. [dek] is not modified.
+     * Wraps [dek] in a new symmetric envelope (0x03, or 0x43 with the user-authentication policy)
+     * with the Keystore AES key of the configured policy. Needs the device unlocked (UDR) and, for
+     * 0x43, a recent user authentication. [dek] is not modified.
+     */
+    private fun sealDekSymmetric(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader =
+        finishSymmetricWrap(beginSymmetricWrap(), dek, dataIv, op)
+
+    /**
+     * Wraps [dek] in a new asymmetric envelope (0x02, or 0x42 with the user-authentication policy)
+     * with only the DE-cached public key of the configured policy. Works while locked and before
+     * the first unlock, because no Keystore secret is used. [dek] is not modified.
      */
     private fun sealDekAsymmetric(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
-        val recipientPubKey = loadRecipientPublicKey()
+        val keySet = writeKeySet
+        val format = RawHybridFormat.compose(RawHybridFormat.SUITE_ASYMMETRIC, keySet.policyBits)
+        val recipientPubKey = loadRecipientPublicKey(keySet)
         val salt = newSalt()
         var ephemeralKeyPair: KeyPair? = null
         var sharedSecret: ByteArray? = null
@@ -516,11 +672,11 @@ class RawHybridKeyProvider(
             wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
             wrapCipher.init(Cipher.ENCRYPT_MODE, kekSpec)
             val wrapIv = wrapCipher.iv
-            wrapCipher.updateAAD(wrapAad(FORMAT_ASYMMETRIC, salt))
+            wrapCipher.updateAAD(wrapAad(format, salt))
             val wrappedDek = wrapCipher.doFinal(dek)
-            return EnvelopeHeader(FORMAT_ASYMMETRIC, ephemeralPublicKey, salt, wrappedDek, wrapIv, dataIv)
+            return EnvelopeHeader(format, ephemeralPublicKey, salt, wrappedDek, wrapIv, dataIv)
         } finally {
-            SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(FORMAT_ASYMMETRIC)} =====")
+            SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(format)} =====")
             SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
             // The PKCS#8 export of the ephemeral private key exists only for audit tooling: the export
             // leaves a copy in the native heap that the library cannot zeroize, so it runs only while a
@@ -544,57 +700,71 @@ class RawHybridKeyProvider(
     }
 
     /**
-     * Recovers the DEK from [header]. Uses Android Keystore (ECDH for 0x02, AES-GCM for 0x03), so
-     * the corresponding key must be usable: UDR keys require the device to be unlocked (Keystore
-     * throws otherwise). The caller must zeroize the returned DEK.
+     * Recovers the DEK from [header] with the keys of the policy in its format byte (ECDH for
+     * 0x02 / 0x42, AES-GCM for 0x03 / 0x43), so files of either policy can be read. The key must be
+     * usable: otherwise [ProtectedDataUnavailableException] tells whether the device is locked or a
+     * new user authentication is needed. The caller must zeroize the returned DEK.
      */
-    private fun unsealDek(header: EnvelopeHeader, op: String): ByteArray =
-        if (header.format == FORMAT_SYMMETRIC) unsealDekSymmetric(header, op) else unsealDekAsymmetric(header, op)
+    private fun unsealDek(header: EnvelopeHeader, op: String): ByteArray {
+        val keySet = keySetFor(RawHybridFormat.policyOf(header.format))
+        return if (RawHybridFormat.suiteOf(header.format) == RawHybridFormat.SUITE_SYMMETRIC) {
+            unsealDekSymmetric(header, keySet, op)
+        } else {
+            unsealDekAsymmetric(header, keySet, op)
+        }
+    }
 
-    private fun unsealDekSymmetric(header: EnvelopeHeader, op: String): ByteArray {
-        val aesKey = getOrCreateSymmetricKey()
+    private fun unsealDekSymmetric(header: EnvelopeHeader, keySet: KeySet, op: String): ByteArray {
+        val aesKey = symmetricKeyFor(keySet, create = false)
         val unwrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
+        var begun = false
         try {
-            unwrapCipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.wrapIv))
-            unwrapCipher.updateAAD(wrapAad(FORMAT_SYMMETRIC, null))
-            return unwrapCipher.doFinal(header.wrappedDek)
+            return keystoreCall(keySet.policyBits) {
+                unwrapCipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.wrapIv))
+                begun = true
+                unwrapCipher.updateAAD(wrapAad(header.format, null))
+                unwrapCipher.doFinal(header.wrappedDek)
+            }
         } finally {
-            SecurityAuditLogger.logLine("===== $op: unseal DEK ${formatName(FORMAT_SYMMETRIC)} =====")
-            flushKeystoreAesResidue(aesKey)
+            SecurityAuditLogger.logLine("===== $op: unseal DEK ${formatName(header.format)} =====")
+            // No secret went through Keystore if the operation could not begin (key unusable now).
+            if (begun) flushKeystoreAesResidue(aesKey)
             // The Keystore JCA provider keeps its own copies of the unwrapped DEK until GC.
             HeapResidueSweeper.schedule()
         }
     }
 
-    private fun unsealDekAsymmetric(header: EnvelopeHeader, op: String): ByteArray {
-        val salt = header.salt ?: throw GeneralSecurityException("0x02 envelope without salt")
+    private fun unsealDekAsymmetric(header: EnvelopeHeader, keySet: KeySet, op: String): ByteArray {
+        val salt = header.salt ?: throw GeneralSecurityException("Asymmetric envelope without salt")
         val ephemeralPublicKeyBytes = header.ephemeralPublicKey
-            ?: throw GeneralSecurityException("0x02 envelope without ephemeral public key")
+            ?: throw GeneralSecurityException("Asymmetric envelope without ephemeral public key")
         var recipientPrivateKey: PrivateKey? = null
         var sharedSecret: ByteArray? = null
         var kek: ByteArray? = null
         var kekSpec: CleanSecretKeySpec? = null
         var unwrapCipher: Cipher? = null
         try {
-            val privateKey = loadRecipientPrivateKey()
+            val privateKey = loadRecipientPrivateKey(keySet)
             recipientPrivateKey = privateKey
             val ephemeralPublicKey = KeyFactory.getInstance(EC_KEY_ALGORITHM)
                 .generatePublic(X509EncodedKeySpec(ephemeralPublicKeyBytes))
 
             val keyAgreement = KeyAgreement.getInstance(KEY_AGREEMENT_ALGORITHM)
-            keyAgreement.init(privateKey)
-            keyAgreement.doPhase(ephemeralPublicKey, true)
-            sharedSecret = keyAgreement.generateSecret()
+            sharedSecret = keystoreCall(keySet.policyBits) {
+                keyAgreement.init(privateKey)
+                keyAgreement.doPhase(ephemeralPublicKey, true)
+                keyAgreement.generateSecret()
+            }
             flushKeystoreEcdhResidue(privateKey)
 
             kek = deriveAsymmetricKek(sharedSecret!!, ephemeralPublicKeyBytes, salt)
             kekSpec = CleanSecretKeySpec(kek, DEK_ALGORITHM)
             unwrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
             unwrapCipher.init(Cipher.DECRYPT_MODE, kekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.wrapIv))
-            unwrapCipher.updateAAD(wrapAad(FORMAT_ASYMMETRIC, salt))
+            unwrapCipher.updateAAD(wrapAad(header.format, salt))
             return unwrapCipher.doFinal(header.wrappedDek)
         } finally {
-            SecurityAuditLogger.logLine("===== $op: unseal DEK ${formatName(FORMAT_ASYMMETRIC)} =====")
+            SecurityAuditLogger.logLine("===== $op: unseal DEK ${formatName(header.format)} =====")
             // Keystore private keys are not extractable: encoded is null (logged as such).
             SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Private Key)", recipientPrivateKey?.encoded)
             SecurityAuditLogger.logKeyMaterial("Shared Secret", sharedSecret)
@@ -752,69 +922,96 @@ class RawHybridKeyProvider(
     override fun getUnlockDeviceRequired(): Boolean = unlockedDeviceRequired
 
     /**
-     * [FDP_DAR_EXT.2.4] Re-wraps the DEK of a 0x02 envelope into a new 0x03 symmetric envelope.
-     * The content ciphertext and its IV are reused unchanged. Needs the device to be unlocked.
-     * Returns the input unchanged when no re-wrap is needed (0x03, or [RawHybridEnvelopeMode.ECDH_ONLY]).
+     * [FDP_DAR_EXT.2.4] Re-wraps the DEK of an asymmetric envelope, or of an envelope of the other
+     * key policy, into a new symmetric envelope of the configured policy (0x03 or 0x43). The content
+     * ciphertext and its IV are reused unchanged. Needs the device to be unlocked, and the
+     * conditions of both policies involved. Returns the input unchanged when no re-wrap is needed
+     * (see [needsRewrap]).
      */
     override fun rewrapKeyToSymmetricUdr(encryptedDek: ByteArray): ByteArray {
         val (header, encryptedContent) = deserializeEnvelope(encryptedDek)
         if (!needsRewrap(header.format)) return encryptedDek
-
-        var dekBytes: ByteArray? = null
-        try {
-            dekBytes = unsealDek(header, "Rewrap")
-            val newHeader = sealDekSymmetric(dekBytes, header.dataIv, "Rewrap")
-            return serializeEnvelope(newHeader, encryptedContent)
-        } finally {
-            SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
-            dekBytes?.fill(0)
-            header.ephemeralPublicKey?.fill(0)
-        }
+        return serializeEnvelope(rewrapHeader(header), encryptedContent)
     }
 
     /**
-     * [FDP_DAR_EXT.2.4] Streaming form of [rewrapKeyToSymmetricUdr] for files: reads only the 0x02
-     * envelope header, writes the new 0x03 header, and leaves the content (unchanged by a re-wrap,
-     * because its AAD is only the provider header) for the caller to copy.
+     * [FDP_DAR_EXT.2.4] Streaming form of [rewrapKeyToSymmetricUdr] for files: reads only the
+     * envelope header, writes the new symmetric header, and leaves the content (unchanged by a
+     * re-wrap, because its AAD is only the provider header) for the caller to copy.
      */
     override fun rewrapEnvelopeHeader(input: InputStream, output: OutputStream): Boolean {
         val header = EnvelopeHeader.readFrom(DataInputStream(input))
         if (!needsRewrap(header.format)) {
             throw GeneralSecurityException("Envelope ${formatName(header.format)} does not need a re-wrap")
         }
+        val newHeader = rewrapHeader(header)
+        DataOutputStream(output).let {
+            newHeader.writeTo(it)
+            it.flush()
+        }
+        return true
+    }
+
+    /**
+     * Moves the DEK of [header] into a new symmetric envelope of the configured policy. The target
+     * wrap begins first, so that no DEK is unsealed when the configured key cannot be used now: that
+     * case throws [RewrapTargetUnavailableException], and the same for every other file. The source
+     * envelope needs the conditions of its own policy, otherwise [ProtectedDataUnavailableException].
+     */
+    private fun rewrapHeader(header: EnvelopeHeader): EnvelopeHeader {
+        val wrap = try {
+            beginSymmetricWrap()
+        } catch (e: ProtectedDataUnavailableException) {
+            throw RewrapTargetUnavailableException(e)
+        }
         var dekBytes: ByteArray? = null
         try {
             dekBytes = unsealDek(header, "Rewrap")
-            val newHeader = sealDekSymmetric(dekBytes, header.dataIv, "Rewrap")
-            DataOutputStream(output).let {
-                newHeader.writeTo(it)
-                it.flush()
-            }
-            return true
+            return finishSymmetricWrap(wrap, dekBytes, header.dataIv, "Rewrap")
         } finally {
             SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
             dekBytes?.fill(0)
             header.ephemeralPublicKey?.fill(0)
+            // The unseal failed: end the begun wrap now. Left to GC, abandoned operations fill the
+            // KeyMint operation table (shared by all apps) when many files are deferred.
+            if (dekBytes == null) cancelSymmetricWrap(wrap)
         }
     }
 
-    override fun isSymmetricallyWrapped(encryptedDek: ByteArray): Boolean {
-        if (encryptedDek.isEmpty()) return false
-        return encryptedDek[0] == FORMAT_SYMMETRIC
+    /**
+     * Ends a begun wrap that will not be used, by finishing it without input (Keystore returns only
+     * a GCM tag over the AAD; no secret is sent). Best effort.
+     */
+    private fun cancelSymmetricWrap(wrap: BegunSymmetricWrap) {
+        try {
+            wrap.cipher.doFinal()
+        } catch (e: Exception) {
+            Log.d(TAG, "Cancelling a begun wrap failed (ignored): ${e.javaClass.simpleName}")
+        }
     }
 
-    /** Only the default mode re-wraps, and only 0x02 files. */
+    override fun isSymmetricallyWrapped(encryptedDek: ByteArray): Boolean =
+        encryptedDek.isNotEmpty() && isUnlockedOnlyFormat(encryptedDek[0])
+
+    /**
+     * Only the default mode re-wraps: asymmetric envelopes, and envelopes of the other key policy
+     * (moved to the configured one). [RawHybridEnvelopeMode.ECDH_ONLY] never re-wraps.
+     */
     override fun needsRewrap(formatByte: Byte): Boolean =
-        envelopeMode == RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK && formatByte == FORMAT_ASYMMETRIC
+        envelopeMode == RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK && RawHybridFormat.isKnown(formatByte) &&
+            (RawHybridFormat.suiteOf(formatByte) == RawHybridFormat.SUITE_ASYMMETRIC ||
+                RawHybridFormat.policyOf(formatByte) != writePolicyBits)
 
     override fun shouldRewrapOnRead(formatByte: Byte): Boolean =
         needsRewrap(formatByte) && !isDeviceLockedNow()
 
     override fun destroy() {
-        // [FCS_CKM_EXT.4] & [FCS_STG_EXT.2] Secure deletion from persistent storage
+        // [FCS_CKM_EXT.4] & [FCS_STG_EXT.2] Secure deletion from persistent storage (both key policies)
         val aliasesToDelete = listOf(
-            masterKeyAlias,
-            symmetricKeyAlias,
+            udrKeySet.ecAlias,
+            udrKeySet.aesAlias,
+            authKeySet.ecAlias,
+            authKeySet.aesAlias,
             // Keys that earlier development builds created; deleted so that none are left behind.
             "${masterKeyAlias}_kdf_hmac",
             "${masterKeyAlias}_symmetric_ec",
@@ -837,10 +1034,11 @@ class RawHybridKeyProvider(
 }
 
 /**
- * Parsed envelope header. On-disk layout (all lengths are big-endian 32-bit ints):
+ * Parsed envelope header. On-disk layout (all lengths are big-endian 32-bit ints), by algorithm
+ * suite (bits 5-0 of the format byte; the key policy bits do not change the layout):
  *
- *     0x02 : format | len eph | eph | len salt | salt | len wrapped | wrapped | len wrapIv | wrapIv | len dataIv | dataIv | content
- *     0x03 : format | len wrapped | wrapped | len wrapIv | wrapIv | len dataIv | dataIv | content
+ *     0x02 / 0x42 : format | len eph | eph | len salt | salt | len wrapped | wrapped | len wrapIv | wrapIv | len dataIv | dataIv | content
+ *     0x03 / 0x43 : format | len wrapped | wrapped | len wrapIv | wrapIv | len dataIv | dataIv | content
  */
 private class EnvelopeHeader(
     val format: Byte,
@@ -852,9 +1050,9 @@ private class EnvelopeHeader(
 ) {
     fun writeTo(out: DataOutputStream) {
         out.writeByte(format.toInt())
-        if (format == RawHybridKeyProvider.FORMAT_ASYMMETRIC) {
-            val eph = ephemeralPublicKey ?: throw IllegalArgumentException("Ephemeral public key required for 0x02")
-            val s = salt ?: throw IllegalArgumentException("Salt required for 0x02")
+        if (RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_ASYMMETRIC) {
+            val eph = ephemeralPublicKey ?: throw IllegalArgumentException("Ephemeral public key required for the asymmetric envelope")
+            val s = salt ?: throw IllegalArgumentException("Salt required for the asymmetric envelope")
             out.writeInt(eph.size)
             out.write(eph)
             out.writeInt(s.size)
@@ -871,7 +1069,7 @@ private class EnvelopeHeader(
     /** Number of bytes [writeTo] writes. */
     fun serializedSize(): Int {
         var size = 1 + 4 + wrappedDek.size + 4 + wrapIv.size + 4 + dataIv.size
-        if (format == RawHybridKeyProvider.FORMAT_ASYMMETRIC) {
+        if (RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_ASYMMETRIC) {
             size += 4 + (ephemeralPublicKey?.size ?: 0) + 4 + (salt?.size ?: 0)
         }
         return size
@@ -891,7 +1089,7 @@ private class EnvelopeHeader(
             }
             var eph: ByteArray? = null
             var salt: ByteArray? = null
-            if (format == RawHybridKeyProvider.FORMAT_ASYMMETRIC) {
+            if (RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_ASYMMETRIC) {
                 eph = readField(input, "ephemeral key", 1, MAX_EPHEMERAL_KEY_BYTES)
                 salt = readField(input, "salt", RawHybridKeyProvider.SALT_SIZE_BYTES, RawHybridKeyProvider.SALT_SIZE_BYTES)
             }

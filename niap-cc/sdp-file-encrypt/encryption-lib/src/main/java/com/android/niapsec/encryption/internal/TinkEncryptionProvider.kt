@@ -21,8 +21,10 @@ import android.net.Uri
 import android.util.Log
 import com.android.niapsec.encryption.api.PendingRewrap
 import com.android.niapsec.encryption.api.ProtectedDataTooLargeException
+import com.android.niapsec.encryption.api.ProtectedDataUnavailableException
 import com.android.niapsec.encryption.api.SweepResult
 import com.android.niapsec.encryption.internal.keymanagement.KeyProvider
+import com.android.niapsec.encryption.internal.keymanagement.RewrapTargetUnavailableException
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -198,9 +200,19 @@ class TinkEncryptionProvider(
         // [B-6] Never crash the app for a re-wrap: the file stays as it was and is retried later.
         Log.e(TAG, "Out of memory while re-wrapping ${fileUri.path}; the file was left unchanged")
         false
+    } catch (e: RewrapTargetUnavailableException) {
+        Log.i(TAG, "Re-wrap deferred (${e.unavailable.reason}): ${fileUri.lastPathSegment}")
+        false
+    } catch (e: ProtectedDataUnavailableException) {
+        Log.i(TAG, "Re-wrap deferred (${e.reason}): ${fileUri.lastPathSegment}")
+        false
     }
 
-    /** [rewrapFileKey] without the OutOfMemoryError handling, so that a sweep can stop on it. */
+    /**
+     * [rewrapFileKey] without the handling of OutOfMemoryError and of keys that cannot be used now
+     * ([RewrapTargetUnavailableException], [ProtectedDataUnavailableException]), so that a sweep
+     * can react to them.
+     */
     private fun rewrapFileKeyLettingOomThrough(fileUri: Uri): Boolean {
         val path = fileUri.path ?: return false
         val file = File(path)
@@ -219,6 +231,10 @@ class TinkEncryptionProvider(
         } catch (e: NotImplementedError) {
             Log.d(TAG, "Rewrap not supported by current KeyProvider")
             false
+        } catch (e: RewrapTargetUnavailableException) {
+            throw e
+        } catch (e: ProtectedDataUnavailableException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to rewrap file: $path", e)
             false
@@ -331,6 +347,8 @@ class TinkEncryptionProvider(
      * new files after [maxDurationMs] (0 = no limit), so that a large backlog can be processed in
      * several sweeps (each re-wrap costs about one second because of the residue flush; files that
      * are opened in between are re-wrapped on read). Stops on OutOfMemoryError instead of crashing.
+     * A file whose key cannot be used now is deferred, not failed; if the configured key itself
+     * cannot be used now (device locked, or the user-authentication timeout passed), the sweep stops.
      * A file that fails is left unchanged and counted as failed; a later sweep retries it.
      */
     override fun sweepAndRewrapDirectory(targetDir: File, maxDurationMs: Long): SweepResult {
@@ -338,6 +356,7 @@ class TinkEncryptionProvider(
         val deadline = if (maxDurationMs > 0) System.nanoTime() + maxDurationMs * 1_000_000L else Long.MAX_VALUE
         var rewrapped = 0
         var failed = 0
+        var deferred = 0
         var stoppedEarly = false
         val files = targetDir.listFiles() ?: return SweepResult(0, 0, 0, false)
         for (file in files) {
@@ -353,12 +372,21 @@ class TinkEncryptionProvider(
                     if (rewrapFileKeyLettingOomThrough(Uri.fromFile(file))) rewrapped++ else failed++
                 }
             } catch (e: NotImplementedError) {
-                return SweepResult(rewrapped, failed, 0, false)
+                return SweepResult(rewrapped, failed, 0, false, deferred)
             } catch (e: OutOfMemoryError) {
                 Log.e(TAG, "Sweep stopped: out of memory at ${file.name}; the file was left unchanged")
                 failed++
                 stoppedEarly = true
                 break
+            } catch (e: RewrapTargetUnavailableException) {
+                // Every other file would fail the same way: the rest waits for a later sweep.
+                Log.i(TAG, "Sweep stopped at ${file.name}: the configured key is unavailable now (${e.unavailable.reason})")
+                deferred++
+                stoppedEarly = true
+                break
+            } catch (e: ProtectedDataUnavailableException) {
+                Log.i(TAG, "Sweep deferred ${file.name}: its key is unavailable now (${e.reason})")
+                deferred++
             } catch (e: Exception) {
                 Log.w(TAG, "Sweep skipped file: ${file.name}", e)
                 failed++
@@ -367,9 +395,9 @@ class TinkEncryptionProvider(
         val remaining = try {
             pendingRewrap(targetDir).files
         } catch (t: Throwable) {
-            failed
+            failed + deferred
         }
-        return SweepResult(rewrapped, failed, remaining, stoppedEarly)
+        return SweepResult(rewrapped, failed, remaining, stoppedEarly, deferred)
     }
 
     override fun pendingRewrap(targetDir: File): PendingRewrap {
