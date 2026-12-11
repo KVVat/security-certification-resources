@@ -367,6 +367,33 @@ class RawHybridKeyPolicyTest {
         assertRejected("0x02 relabeled as 0x42 without policy 01 keys") { read(m, asym) }
     }
 
+    /**
+     * Android deletes the keys of the user-authentication policy when the secure lock screen is
+     * removed (on Android 12 to 14 also UnlockedDeviceRequired keys), while a live provider still
+     * holds the cached public key. Simulated here by deleting the key pair.
+     */
+    @Test
+    fun deletedKeyPair_isNotUsedForNewFiles() {
+        val alias = newAlias()
+        val m = manager(alias)
+        val before = File(testDir, "before.enc").also { lockedWrite(m, it, "before") }
+        keyStore.deleteEntry(alias)
+        val after = File(testDir, "after.enc").also { lockedWrite(m, it, "after") }
+        assertTrue("A new key pair was created", keyStore.containsAlias(alias))
+        assertEquals("A file written after the deletion is readable", "after", read(m, after))
+        assertRejected("A file of the deleted key pair") { read(m, before) }
+    }
+
+    @Test
+    fun deletedUserAuthenticationKeyPair_isCreatedAgainWhileALockScreenExists() {
+        val alias = newAlias()
+        val m = manager(alias, EXPIRED)
+        keyStore.deleteEntry("${alias}_auth")
+        lockedWrite(m, File(testDir, "after.enc"), "after")
+        assertTrue(keyStore.containsAlias("${alias}_auth"))
+        assertEquals(0x42, formatOf(File(testDir, "after.enc")))
+    }
+
     @Test
     fun destroy_removesTheKeysOfBothPolicies() {
         val alias = newAlias()

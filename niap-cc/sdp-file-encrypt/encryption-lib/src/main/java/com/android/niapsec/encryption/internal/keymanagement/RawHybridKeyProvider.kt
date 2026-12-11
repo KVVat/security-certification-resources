@@ -189,6 +189,7 @@ class RawHybridKeyProvider(
 
     private val secureRandom = SecureRandom()
     private val symmetricKeyLock = Any()
+    private val keyPairLock = Any()
 
     companion object {
         private const val TAG = "RawHybridKeyProvider"
@@ -329,7 +330,10 @@ class RawHybridKeyProvider(
      */
     private fun symmetricKeyFor(keySet: KeySet, create: Boolean): SecretKey = synchronized(symmetricKeyLock) {
         (keyStore.getKey(keySet.aesAlias, null) as? SecretKey)?.let { return it }
-        if (!create) throw GeneralSecurityException("Symmetric wrapping key not found in Keystore: ${keySet.aesAlias}")
+        if (!create) throw GeneralSecurityException(
+            "Symmetric wrapping key not found in Keystore: ${keySet.aesAlias} (it may have been deleted, for example " +
+                "when the secure lock screen was removed); the file cannot be decrypted"
+        )
         val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
         val builder = KeyGenParameterSpec.Builder(keySet.aesAlias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
@@ -357,7 +361,10 @@ class RawHybridKeyProvider(
 
     private fun loadRecipientPrivateKey(keySet: KeySet): PrivateKey {
         val entry = keyStore.getEntry(keySet.ecAlias, null)
-            ?: throw GeneralSecurityException("Master key alias not found in Keystore: ${keySet.ecAlias}")
+            ?: throw GeneralSecurityException(
+                "Master key alias not found in Keystore: ${keySet.ecAlias} (it may have been deleted, for example " +
+                    "when the secure lock screen was removed); the file cannot be decrypted"
+            )
         if (entry !is KeyStore.PrivateKeyEntry) {
             throw GeneralSecurityException("Keystore entry is not a private key: ${keySet.ecAlias}")
         }
@@ -648,8 +655,34 @@ class RawHybridKeyProvider(
      * with only the DE-cached public key of the configured policy. Works while locked and before
      * the first unlock, because no Keystore secret is used. [dek] is not modified.
      */
+    /**
+     * Never encrypts to a cached public key whose private key no longer exists. Android deletes the
+     * keys of the user-authentication policy when the secure lock screen is removed (on Android 12
+     * to 14 also the UnlockedDeviceRequired keys), while this provider may still hold the public key.
+     * A missing key pair is created again: files of the deleted key stay unreadable, but new files
+     * are readable. If it cannot be created now (user-authentication policy without a secure lock
+     * screen), the write fails instead of producing a file that can never be decrypted.
+     */
+    private fun ensureKeyPairExists(keySet: KeySet) {
+        synchronized(keyPairLock) {
+            if (keyStore.containsAlias(keySet.ecAlias)) return
+            Log.w(TAG, "Key pair ${keySet.ecAlias} no longer exists; creating a new one (files of the deleted key cannot be decrypted)")
+            prefs.edit().remove(keySet.publicKeyPref).apply()
+            try {
+                generateAndStoreKeyPairIfNeeded(keySet)
+            } catch (e: Exception) {
+                throw GeneralSecurityException(
+                    "The key pair of this key policy was deleted (for example, the secure lock screen was removed) " +
+                        "and cannot be created now",
+                    e
+                )
+            }
+        }
+    }
+
     private fun sealDekAsymmetric(dek: ByteArray, noncePrefix: ByteArray, op: String): EnvelopeHeader {
         val keySet = writeKeySet
+        ensureKeyPairExists(keySet)
         val format = RawHybridFormat.compose(RawHybridFormat.SUITE_ASYMMETRIC, keySet.policyBits)
         val recipientPubKey = loadRecipientPublicKey(keySet)
         val salt = newSalt()

@@ -29,14 +29,23 @@ import java.security.GeneralSecurityException
  * the configured policy by the next re-wrap.
  */
 sealed class RawHybridKeyPolicy {
-    /** Format bits `00`: the keys can be used only while the device is unlocked (UnlockedDeviceRequired). */
+    /**
+     * Format bits `00`: the keys can be used only while the device is unlocked (UnlockedDeviceRequired).
+     *
+     * On Android 15 and higher this works with or without a secure lock screen (without one, the
+     * device is never considered locked), and the keys are kept when the lock screen is removed or
+     * set. On Android 12 to 14, because of platform bugs fixed in Android 15, the keys cannot be
+     * created without a secure lock screen, and removing the lock screen deletes them.
+     */
     data object UnlockedDeviceRequired : RawHybridKeyPolicy()
 
     /**
      * Format bits `01`: in addition, the keys can be used only within [timeoutSeconds] after the user
      * authenticated with the device credential or a strong biometric (unlocking the device counts).
      *
-     * - Needs a secure lock screen; removing the lock screen permanently invalidates these keys.
+     * - Needs a secure lock screen (PIN, pattern, or password); without one, creating the keys fails.
+     *   When the secure lock screen is removed, Android deletes these keys: files of this policy can
+     *   no longer be read, also after a lock screen is set again (new keys are created then).
      * - The timeout applies when the keys are created. To change it, destroy the keys and start over.
      * - Writing while the authentication has expired still works: the file uses the asymmetric
      *   envelope (`0x42`) and is re-wrapped later. Reading then throws

@@ -51,9 +51,11 @@ import java.io.OutputStream
  *   [RawHybridKeyPolicy.UnlockedDeviceRequired] (default) needs the device to be unlocked.
  *   [RawHybridKeyPolicy.UserAuthentication] also needs a user authentication (device credential or
  *   strong biometric; unlocking the device counts) within its timeout, and a secure lock screen
- *   (otherwise this constructor throws). Writing never needs the authentication: without it, data is
+ *   (otherwise this constructor throws; removing the lock screen makes Android delete these keys, so
+ *   their files can no longer be read). Writing never needs the authentication: without it, data is
  *   written in the asymmetric envelope and re-wrapped later. Files of the other policy stay readable
- *   and are moved to the configured policy by the next re-wrap.
+ *   and are moved to the configured policy by the next re-wrap. See the README for the behavior
+ *   without a secure lock screen, also for [RawHybridKeyPolicy.UnlockedDeviceRequired] on Android 12 to 14.
  *
  * Reading or re-wrapping data whose key cannot be used now throws
  * [ProtectedDataUnavailableException]: [ProtectedDataUnavailableException.Reason.LOCKED] (wait for
