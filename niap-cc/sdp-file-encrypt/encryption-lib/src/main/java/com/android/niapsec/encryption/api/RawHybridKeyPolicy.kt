@@ -76,3 +76,17 @@ class ProtectedDataUnavailableException(val reason: Reason, cause: Throwable? = 
 ) {
     enum class Reason { LOCKED, AUTHENTICATION_REQUIRED }
 }
+
+/**
+ * Thrown when a file cannot be decrypted because the key it was encrypted with no longer exists on
+ * this device: for example, Android deletes the keys of [RawHybridKeyPolicy.UserAuthentication] when
+ * the secure lock screen is removed (on Android 12 to 14 also the keys of
+ * [RawHybridKeyPolicy.UnlockedDeviceRequired]), and keys created afterwards are different keys. The
+ * file can never be decrypted on this device.
+ *
+ * The decision uses the key identifier in the envelope header, which cannot be authenticated without
+ * the key: a file whose header was modified can also be reported this way. Apps should ask the user
+ * before deleting such files.
+ */
+class ProtectedDataKeyLostException(message: String, cause: Throwable? = null) : GeneralSecurityException(message, cause)
+

@@ -24,6 +24,7 @@ import android.security.keystore.KeyProperties
 import android.security.keystore.UserNotAuthenticatedException
 import android.util.Base64
 import android.util.Log
+import com.android.niapsec.encryption.api.ProtectedDataKeyLostException
 import com.android.niapsec.encryption.api.ProtectedDataUnavailableException
 import com.android.niapsec.encryption.api.RawHybridEnvelopeMode
 import com.android.niapsec.encryption.api.RawHybridKeyPolicy
@@ -52,6 +53,7 @@ import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.SecureRandom
@@ -160,6 +162,8 @@ class RawHybridKeyProvider(
         val aesAlias = if (userAuth) "${masterKeyAlias}_aes_udr_auth" else "${masterKeyAlias}_aes_udr"
         /** Device-protected cache of the EC public key, for writes while locked. */
         val publicKeyPref = if (userAuth) "${KEY_PUBLIC_KEY_PREF}_auth" else KEY_PUBLIC_KEY_PREF
+        /** [B-18] Random identifier of the current AES key, written when the key is created. */
+        val aesKeyIdPref = if (userAuth) "${KEY_AES_KEY_ID_PREF}_auth" else KEY_AES_KEY_ID_PREF
     }
 
     private val udrKeySet = KeySet(RawHybridFormat.POLICY_UDR)
@@ -195,6 +199,19 @@ class RawHybridKeyProvider(
         private const val TAG = "RawHybridKeyProvider"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val KEY_PUBLIC_KEY_PREF = "master_public_key"
+        private const val KEY_AES_KEY_ID_PREF = "aes_key_id"
+
+        /** [B-18] Size of the key identifier in the envelope header. */
+        const val KEY_ID_SIZE = 8
+
+        private val KEY_ID_LABEL = "RawHybrid/key-id".toByteArray(Charsets.US_ASCII)
+
+        /** [B-18] Identifier of an EC key pair: the first 8 bytes of SHA-256(label || X.509 public key). */
+        internal fun keyIdOfPublicKey(encodedPublicKey: ByteArray): ByteArray {
+            val digest = MessageDigest.getInstance("SHA-256")
+            digest.update(KEY_ID_LABEL)
+            return digest.digest(encodedPublicKey).copyOf(KEY_ID_SIZE)
+        }
         private const val EC_KEY_ALGORITHM = KeyProperties.KEY_ALGORITHM_EC
         private const val EC_CURVE = "secp521r1"
         private const val KEY_AGREEMENT_ALGORITHM = "ECDH"
@@ -343,7 +360,57 @@ class RawHybridKeyProvider(
             .setUnlockedDeviceRequired(true)
         applyUserAuthentication(builder, keySet)
         keyGenerator.init(builder.build())
-        keyGenerator.generateKey()
+        val key = keyGenerator.generateKey()
+        storeNewAesKeyId(keySet)
+        key
+    }
+
+    /** [B-18] Gives a newly created AES key of [keySet] a new random identifier. */
+    private fun storeNewAesKeyId(keySet: KeySet): ByteArray {
+        val id = ByteArray(KEY_ID_SIZE).also { secureRandom.nextBytes(it) }
+        prefs.edit().putString(keySet.aesKeyIdPref, Base64.encodeToString(id, Base64.NO_WRAP)).commit()
+        return id
+    }
+
+    private fun storedAesKeyId(keySet: KeySet): ByteArray? =
+        prefs.getString(keySet.aesKeyIdPref, null)?.let { Base64.decode(it, Base64.NO_WRAP) }
+
+    /**
+     * [B-18] Identifier of the current AES key of [keySet] for a new envelope. A key that has no
+     * stored identifier (created before identifiers existed, or after the app's data was cleared)
+     * gets one now.
+     */
+    private fun aesKeyIdForWrite(keySet: KeySet): ByteArray = synchronized(symmetricKeyLock) {
+        storedAesKeyId(keySet) ?: storeNewAesKeyId(keySet)
+    }
+
+    /**
+     * [B-18] Throws [ProtectedDataKeyLostException] if the key of [header] certainly no longer exists:
+     * the key pair is missing or is a different key pair (its identifier is derived from the public
+     * key), or the AES key is missing. Runs before any Keystore operation, so that such files cost
+     * no operations and no residue flushes. A replaced AES key is detected after a failed unwrap
+     * ([isAesKeyReplaced]), because its identifier is not derived from the key.
+     */
+    private fun checkKeyOfFileExists(header: EnvelopeHeader, keySet: KeySet) {
+        if (RawHybridFormat.suiteOf(header.format) == RawHybridFormat.SUITE_SYMMETRIC) {
+            if (!keyStore.containsAlias(keySet.aesAlias)) {
+                throw ProtectedDataKeyLostException("The AES key of this file no longer exists on this device (${keySet.aesAlias})")
+            }
+        } else {
+            val certificate = keyStore.getCertificate(keySet.ecAlias)
+                ?: throw ProtectedDataKeyLostException("The key pair of this file no longer exists on this device (${keySet.ecAlias})")
+            if (!keyIdOfPublicKey(certificate.publicKey.encoded).contentEquals(header.keyId)) {
+                throw ProtectedDataKeyLostException(
+                    "This file was encrypted for a key pair that no longer exists on this device (${keySet.ecAlias} was created again)"
+                )
+            }
+        }
+    }
+
+    /** [B-18] True if the AES key of [keySet] has a known identifier that differs from the file's. */
+    private fun isAesKeyReplaced(header: EnvelopeHeader, keySet: KeySet): Boolean {
+        val current = storedAesKeyId(keySet) ?: return false
+        return !current.contentEquals(header.keyId)
     }
 
     private fun savePublicKey(keySet: KeySet, publicKey: PublicKey) {
@@ -576,9 +643,9 @@ class RawHybridKeyProvider(
     private fun deriveAsymmetricKek(sharedSecret: ByteArray, ephemeralPublicKey: ByteArray, salt: ByteArray): ByteArray =
         SafeHkdf.computeHkdf(sharedSecret, salt, HKDF_INFO_PREFIX_ASYMMETRIC + ephemeralPublicKey, KEK_SIZE_BYTES)
 
-    /** AAD of the DEK wrap: `format byte` (0x03) or `format byte || salt` (0x02). */
-    private fun wrapAad(format: Byte, salt: ByteArray?): ByteArray =
-        if (salt == null) byteArrayOf(format) else byteArrayOf(format) + salt
+    /** AAD of the DEK wrap: `format byte || key id` (symmetric) or `format byte || key id || salt` (asymmetric). */
+    private fun wrapAad(format: Byte, keyId: ByteArray, salt: ByteArray?): ByteArray =
+        if (salt == null) byteArrayOf(format) + keyId else byteArrayOf(format) + keyId + salt
 
     // ------------------------------------------------------------------------------------------
     // DEK sealing / unsealing
@@ -605,7 +672,7 @@ class RawHybridKeyProvider(
     }
 
     /** A symmetric DEK wrap that Keystore has begun ([beginSymmetricWrap]); no secret has been sent yet. */
-    private class BegunSymmetricWrap(val format: Byte, val policyBits: Int, val aesKey: SecretKey, val cipher: Cipher)
+    private class BegunSymmetricWrap(val format: Byte, val policyBits: Int, val keyId: ByteArray, val aesKey: SecretKey, val cipher: Cipher)
 
     /**
      * Begins wrapping a DEK in a new symmetric envelope (0x03, or 0x43 with the user-authentication
@@ -618,12 +685,13 @@ class RawHybridKeyProvider(
         val keySet = writeKeySet
         val format = RawHybridFormat.compose(RawHybridFormat.SUITE_SYMMETRIC, keySet.policyBits)
         val aesKey = symmetricKeyFor(keySet, create = true)
+        val keyId = aesKeyIdForWrite(keySet)
         val wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
         keystoreCall(keySet.policyBits) {
             wrapCipher.init(Cipher.ENCRYPT_MODE, aesKey) // Keystore generates the IV
-            wrapCipher.updateAAD(wrapAad(format, null))
+            wrapCipher.updateAAD(wrapAad(format, keyId, null))
         }
-        return BegunSymmetricWrap(format, keySet.policyBits, aesKey, wrapCipher)
+        return BegunSymmetricWrap(format, keySet.policyBits, keyId, aesKey, wrapCipher)
     }
 
     /**
@@ -634,7 +702,7 @@ class RawHybridKeyProvider(
         try {
             val wrapIv = wrap.cipher.iv
             val wrappedDek = keystoreCall(wrap.policyBits) { wrap.cipher.doFinal(dek) }
-            return EnvelopeHeader(wrap.format, null, null, wrappedDek, wrapIv, noncePrefix)
+            return EnvelopeHeader(wrap.format, wrap.keyId, null, null, wrappedDek, wrapIv, noncePrefix)
         } finally {
             SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(wrap.format)} =====")
             flushKeystoreAesResidue(wrap.aesKey)
@@ -685,6 +753,7 @@ class RawHybridKeyProvider(
         ensureKeyPairExists(keySet)
         val format = RawHybridFormat.compose(RawHybridFormat.SUITE_ASYMMETRIC, keySet.policyBits)
         val recipientPubKey = loadRecipientPublicKey(keySet)
+        val keyId = keyIdOfPublicKey(recipientPubKey.encoded)
         val salt = newSalt()
         var ephemeralKeyPair: KeyPair? = null
         var sharedSecret: ByteArray? = null
@@ -709,9 +778,9 @@ class RawHybridKeyProvider(
             wrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
             wrapCipher.init(Cipher.ENCRYPT_MODE, kekSpec)
             val wrapIv = wrapCipher.iv
-            wrapCipher.updateAAD(wrapAad(format, salt))
+            wrapCipher.updateAAD(wrapAad(format, keyId, salt))
             val wrappedDek = wrapCipher.doFinal(dek)
-            return EnvelopeHeader(format, ephemeralPublicKey, salt, wrappedDek, wrapIv, noncePrefix)
+            return EnvelopeHeader(format, keyId, ephemeralPublicKey, salt, wrappedDek, wrapIv, noncePrefix)
         } finally {
             SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(format)} =====")
             SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
@@ -744,10 +813,22 @@ class RawHybridKeyProvider(
      */
     private fun unsealDek(header: EnvelopeHeader, op: String): ByteArray {
         val keySet = keySetFor(RawHybridFormat.policyOf(header.format))
-        return if (RawHybridFormat.suiteOf(header.format) == RawHybridFormat.SUITE_SYMMETRIC) {
-            unsealDekSymmetric(header, keySet, op)
-        } else {
-            unsealDekAsymmetric(header, keySet, op)
+        checkKeyOfFileExists(header, keySet)
+        if (RawHybridFormat.suiteOf(header.format) != RawHybridFormat.SUITE_SYMMETRIC) {
+            return unsealDekAsymmetric(header, keySet, op)
+        }
+        try {
+            return unsealDekSymmetric(header, keySet, op)
+        } catch (e: ProtectedDataUnavailableException) {
+            throw e
+        } catch (e: GeneralSecurityException) {
+            if (isAesKeyReplaced(header, keySet)) {
+                throw ProtectedDataKeyLostException(
+                    "This file was encrypted with an AES key that no longer exists on this device (${keySet.aesAlias} was created again)",
+                    e
+                )
+            }
+            throw e
         }
     }
 
@@ -759,7 +840,7 @@ class RawHybridKeyProvider(
             return keystoreCall(keySet.policyBits) {
                 unwrapCipher.init(Cipher.DECRYPT_MODE, aesKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.wrapIv))
                 begun = true
-                unwrapCipher.updateAAD(wrapAad(header.format, null))
+                unwrapCipher.updateAAD(wrapAad(header.format, header.keyId, null))
                 unwrapCipher.doFinal(header.wrappedDek)
             }
         } finally {
@@ -798,7 +879,7 @@ class RawHybridKeyProvider(
             kekSpec = CleanSecretKeySpec(kek, DEK_ALGORITHM)
             unwrapCipher = Cipher.getInstance(DEK_WRAPPING_CIPHER)
             unwrapCipher.init(Cipher.DECRYPT_MODE, kekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.wrapIv))
-            unwrapCipher.updateAAD(wrapAad(header.format, salt))
+            unwrapCipher.updateAAD(wrapAad(header.format, header.keyId, salt))
             return unwrapCipher.doFinal(header.wrappedDek)
         } finally {
             SecurityAuditLogger.logLine("===== $op: unseal DEK ${formatName(header.format)} =====")
@@ -991,6 +1072,8 @@ class RawHybridKeyProvider(
      * envelope needs the conditions of its own policy, otherwise [ProtectedDataUnavailableException].
      */
     private fun rewrapHeader(header: EnvelopeHeader): EnvelopeHeader {
+        // [B-18] A file whose key no longer exists costs no Keystore operation.
+        checkKeyOfFileExists(header, keySetFor(RawHybridFormat.policyOf(header.format)))
         val wrap = try {
             beginSymmetricWrap()
         } catch (e: ProtectedDataUnavailableException) {
@@ -1069,8 +1152,13 @@ class RawHybridKeyProvider(
  * Parsed envelope header. On-disk layout (all lengths are big-endian 32-bit ints), by algorithm
  * suite (bits 5-0 of the format byte; the key policy bits do not change the layout):
  *
- *     0x02 / 0x42 : format | len eph | eph | len salt | salt | len wrapped | wrapped | len wrapIv | wrapIv | len prefix | prefix | content
- *     0x03 / 0x43 : format | len wrapped | wrapped | len wrapIv | wrapIv | len prefix | prefix | content
+ *     0x02 / 0x42 : format | key id (8) | len eph | eph | len salt | salt | len wrapped | wrapped | len wrapIv | wrapIv | len prefix | prefix | content
+ *     0x03 / 0x43 : format | key id (8) | len wrapped | wrapped | len wrapIv | wrapIv | len prefix | prefix | content
+ *
+ * `key id` ([B-18]) identifies the key that wraps the DEK: for the asymmetric envelope it is derived
+ * from the recipient public key, for the symmetric envelope it is a random identifier stored when the
+ * AES key is created. It is part of the wrap AAD. When decryption fails, it tells a file whose key no
+ * longer exists ([ProtectedDataKeyLostException]) from a modified file.
  *
  * `prefix` is the 7-byte nonce prefix of the segmented content ([SegmentedGcm]); `content` is the
  * sequence of segments. Earlier development layouts (a 12-byte data IV and one GCM operation over
@@ -1078,6 +1166,8 @@ class RawHybridKeyProvider(
  */
 private class EnvelopeHeader(
     val format: Byte,
+    /** [B-18] Identifier of the key that wraps the DEK (8 bytes, part of the wrap AAD). */
+    val keyId: ByteArray,
     val ephemeralPublicKey: ByteArray?,
     val salt: ByteArray?,
     val wrappedDek: ByteArray,
@@ -1086,6 +1176,8 @@ private class EnvelopeHeader(
 ) {
     fun writeTo(out: DataOutputStream) {
         out.writeByte(format.toInt())
+        require(keyId.size == RawHybridKeyProvider.KEY_ID_SIZE) { "Key id must be ${RawHybridKeyProvider.KEY_ID_SIZE} bytes" }
+        out.write(keyId)
         if (RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_ASYMMETRIC) {
             val eph = ephemeralPublicKey ?: throw IllegalArgumentException("Ephemeral public key required for the asymmetric envelope")
             val s = salt ?: throw IllegalArgumentException("Salt required for the asymmetric envelope")
@@ -1111,7 +1203,7 @@ private class EnvelopeHeader(
 
     /** Number of bytes [writeTo] writes. */
     fun serializedSize(): Int {
-        var size = 1 + 4 + wrappedDek.size + 4 + wrapIv.size + 4 + noncePrefix.size
+        var size = 1 + keyId.size + 4 + wrappedDek.size + 4 + wrapIv.size + 4 + noncePrefix.size
         if (RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_ASYMMETRIC) {
             size += 4 + (ephemeralPublicKey?.size ?: 0) + 4 + (salt?.size ?: 0)
         }
@@ -1130,6 +1222,7 @@ private class EnvelopeHeader(
             if (!RawHybridKeyProvider.isKnownFormat(format)) {
                 throw GeneralSecurityException("Unsupported envelope format: ${RawHybridKeyProvider.formatName(format)}")
             }
+            val keyId = ByteArray(RawHybridKeyProvider.KEY_ID_SIZE).also { input.readFully(it) }
             var eph: ByteArray? = null
             var salt: ByteArray? = null
             if (RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_ASYMMETRIC) {
@@ -1139,7 +1232,7 @@ private class EnvelopeHeader(
             val wrappedDek = readField(input, "wrapped DEK", 1, MAX_WRAPPED_DEK_BYTES)
             val wrapIv = readField(input, "wrap IV", MIN_IV_BYTES, MAX_IV_BYTES)
             val noncePrefix = readField(input, "nonce prefix", SegmentedGcm.NONCE_PREFIX_SIZE, SegmentedGcm.NONCE_PREFIX_SIZE)
-            return EnvelopeHeader(format, eph, salt, wrappedDek, wrapIv, noncePrefix)
+            return EnvelopeHeader(format, keyId, eph, salt, wrappedDek, wrapIv, noncePrefix)
         }
 
         private fun readField(input: DataInputStream, name: String, minLen: Int, maxLen: Int): ByteArray {

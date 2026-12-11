@@ -61,6 +61,7 @@ class RawHybridEnvelopeFormatTest {
         private const val FORMAT_OFFSET = HEADER_LEN
         private const val ASYMMETRIC: Byte = 0x02
         private const val SYMMETRIC: Byte = 0x03
+        private const val KEY_ID_SIZE = 8
     }
 
     private lateinit var context: Context
@@ -137,6 +138,7 @@ class RawHybridEnvelopeFormatTest {
         val buf = ByteBuffer.wrap(bytes)
         buf.position(FORMAT_OFFSET)
         assertEquals(ASYMMETRIC, buf.get())
+        buf.position(buf.position() + KEY_ID_SIZE)
         val ephLen = buf.int
         buf.position(buf.position() + ephLen)
         assertEquals("Salt must be 32 bytes", 32, buf.int)
@@ -241,10 +243,10 @@ class RawHybridEnvelopeFormatTest {
         b2[saltOff] = (b2[saltOff].toInt() xor 0x01).toByte()
         f2.writeBytes(b2)
         assertRejected(manager, f2, "0x02 with a modified salt")
-        // 0x03: flip the first byte of the wrapped DEK (EHBR | 0x03 | int len | wrapped ...)
+        // 0x03: flip the first byte of the wrapped DEK (EHBR | 0x03 | key id | int len | wrapped ...)
         val f3 = File(testDir, "t3.enc").also { writeAead(manager, it, "integrity") }
         val b3 = f3.readBytes()
-        val wrappedOff = FORMAT_OFFSET + 1 + 4
+        val wrappedOff = FORMAT_OFFSET + 1 + KEY_ID_SIZE + 4
         b3[wrappedOff] = (b3[wrappedOff].toInt() xor 0x01).toByte()
         f3.writeBytes(b3)
         assertRejected(manager, f3, "0x03 with a modified wrapped DEK")

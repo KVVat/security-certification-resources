@@ -48,13 +48,17 @@ class ProtectedDataTooLargeException(val limitBytes: Long) : IOException(
  * @property deferred Files not re-wrapped because a key they need cannot be used now (see
  *   [ProtectedDataUnavailableException]). They are re-wrapped by a sweep after the next unlock or
  *   user authentication.
+ * @property unrecoverable Files whose key no longer exists on this device (see
+ *   [ProtectedDataKeyLostException]). They can never be decrypted or re-wrapped, and are not
+ *   counted in [remaining].
  */
 data class SweepResult(
     val rewrapped: Int,
     val failed: Int,
     val remaining: Int,
     val stoppedEarly: Boolean,
-    val deferred: Int = 0
+    val deferred: Int = 0,
+    val unrecoverable: Int = 0
 )
 
 /**
