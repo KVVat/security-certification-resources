@@ -174,6 +174,9 @@ class EncryptionManager(
      * Re-wraps the file key from the locked-state (asymmetric) scheme to the symmetric scheme.
      * Use it to move data received while locked to symmetric, unlocked-only protection after
      * the device is unlocked (FDP_DAR_EXT.2.4). For RAW_HYBRID: envelope 0x02 (asymmetric) -> 0x03 (symmetric).
+     * Only the envelope header is rebuilt; the content is copied unchanged through a small buffer,
+     * so memory use does not depend on the file size (a temporary copy of the file is written in
+     * the same directory and atomically renamed over it).
      * Requires the device to be unlocked. Returns true if the file is (now) symmetrically wrapped.
      */
     fun rewrapFileKey(file: File): Boolean {

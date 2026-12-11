@@ -763,6 +763,32 @@ class RawHybridKeyProvider(
         }
     }
 
+    /**
+     * [FDP_DAR_EXT.2.4] Streaming form of [rewrapKeyToSymmetricUdr] for files: reads only the 0x02
+     * envelope header, writes the new 0x03 header, and leaves the content (unchanged by a re-wrap,
+     * because its AAD is only the provider header) for the caller to copy.
+     */
+    override fun rewrapEnvelopeHeader(input: InputStream, output: OutputStream): Boolean {
+        val header = EnvelopeHeader.readFrom(DataInputStream(input))
+        if (!needsRewrap(header.format)) {
+            throw GeneralSecurityException("Envelope ${formatName(header.format)} does not need a re-wrap")
+        }
+        var dekBytes: ByteArray? = null
+        try {
+            dekBytes = unsealDek(header, "Rewrap")
+            val newHeader = sealDekSymmetric(dekBytes, header.dataIv, "Rewrap")
+            DataOutputStream(output).let {
+                newHeader.writeTo(it)
+                it.flush()
+            }
+            return true
+        } finally {
+            SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
+            dekBytes?.fill(0)
+            header.ephemeralPublicKey?.fill(0)
+        }
+    }
+
     override fun isSymmetricallyWrapped(encryptedDek: ByteArray): Boolean {
         if (encryptedDek.isEmpty()) return false
         return encryptedDek[0] == FORMAT_SYMMETRIC
@@ -833,6 +859,15 @@ private class EnvelopeHeader(
         out.write(dataIv)
     }
 
+    /** Number of bytes [writeTo] writes. */
+    fun serializedSize(): Int {
+        var size = 1 + 4 + wrappedDek.size + 4 + wrapIv.size + 4 + dataIv.size
+        if (format == RawHybridKeyProvider.FORMAT_ASYMMETRIC) {
+            size += 4 + (ephemeralPublicKey?.size ?: 0) + 4 + (salt?.size ?: 0)
+        }
+        return size
+    }
+
     companion object {
         // Header field bounds (reject malformed or hostile files before allocating)
         private const val MAX_EPHEMERAL_KEY_BYTES = 512
@@ -868,7 +903,8 @@ private class EnvelopeHeader(
 }
 
 private fun serializeEnvelope(header: EnvelopeHeader, encryptedContent: ByteArray): ByteArray {
-    val bos = ByteArrayOutputStream(encryptedContent.size + 256)
+    // Exact size: a buffer that has to grow would briefly hold the content twice more.
+    val bos = ByteArrayOutputStream(header.serializedSize() + encryptedContent.size)
     DataOutputStream(bos).use {
         header.writeTo(it)
         it.write(encryptedContent)

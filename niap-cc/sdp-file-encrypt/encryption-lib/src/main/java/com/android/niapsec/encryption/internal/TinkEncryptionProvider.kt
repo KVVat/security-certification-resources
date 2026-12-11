@@ -20,9 +20,13 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import com.android.niapsec.encryption.internal.keymanagement.KeyProvider
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.GeneralSecurityException
@@ -42,6 +46,8 @@ class TinkEncryptionProvider(
 
     private companion object {
         const val TAG = "TinkEncryptionProvider"
+        /** Buffer size of the streaming re-wrap (the content is copied in chunks of this size). */
+        const val COPY_BUFFER_SIZE = 64 * 1024
     }
 
     /** Serializes re-wrap file replacements (sweep, explicit re-wrap and re-wrap on read). */
@@ -162,34 +168,13 @@ class TinkEncryptionProvider(
 
         return try {
             synchronized(rewrapLock) {
-                val fileBytes = file.readBytes()
-                if (fileBytes.size <= providerHeader.size) return false
-
-                val header = fileBytes.copyOfRange(0, providerHeader.size)
-                val actualCiphertext = fileBytes.copyOfRange(providerHeader.size, fileBytes.size)
-
-                if (!header.contentEquals(providerHeader)) return false
+                val formatByte = peekFormatByte(file) ?: return false
 
                 // Checked under the lock, so a concurrent re-wrap of the same file is a no-op.
-                if (!keyProvider.needsRewrap(actualCiphertext[0])) {
-                    return keyProvider.isSymmetricallyWrapped(actualCiphertext)
+                if (!keyProvider.needsRewrap(formatByte)) {
+                    return keyProvider.isSymmetricallyWrapped(byteArrayOf(formatByte))
                 }
-
-                val newCiphertext = keyProvider.rewrapKeyToSymmetricUdr(actualCiphertext)
-                // Unique temp name in the same directory: the rename is an atomic replace.
-                val tmpFile = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.rewrap.tmp")
-                try {
-                    tmpFile.writeBytes(providerHeader + newCiphertext)
-                    if (!tmpFile.renameTo(file)) {
-                        Log.w(TAG, "Atomic rename failed; rewriting in place: ${file.name}")
-                        file.writeBytes(providerHeader + newCiphertext)
-                    }
-                } finally {
-                    if (tmpFile.exists()) {
-                        tmpFile.delete()
-                    }
-                }
-                true
+                rewrapFileStreaming(file) || rewrapFileInMemory(file)
             }
         } catch (e: NotImplementedError) {
             Log.d(TAG, "Rewrap not supported by current KeyProvider")
@@ -198,6 +183,66 @@ class TinkEncryptionProvider(
             Log.e(TAG, "Failed to rewrap file: $path", e)
             false
         }
+    }
+
+    /**
+     * Re-wraps [file] with memory use independent of its size: writes the provider header and the
+     * new envelope header from the key provider to a temporary file, copies the content unchanged
+     * (it is not decrypted), syncs, and atomically renames the temporary file over [file]. If the
+     * rename fails, [file] is left as it was. Returns false if the key provider has no streaming
+     * re-wrap, so that the caller can fall back to [rewrapFileInMemory].
+     */
+    private fun rewrapFileStreaming(file: File): Boolean {
+        // Unique temp name in the same directory: the rename is an atomic replace.
+        val tmpFile = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.rewrap.tmp")
+        try {
+            BufferedInputStream(FileInputStream(file), COPY_BUFFER_SIZE).use { input ->
+                val header = ByteArray(providerHeader.size)
+                DataInputStream(input).readFully(header)
+                if (!header.contentEquals(providerHeader)) {
+                    throw GeneralSecurityException("Invalid provider header.")
+                }
+                FileOutputStream(tmpFile).use { fos ->
+                    val output = BufferedOutputStream(fos, COPY_BUFFER_SIZE)
+                    output.write(providerHeader)
+                    if (!keyProvider.rewrapEnvelopeHeader(input, output)) return false
+                    input.copyTo(output, COPY_BUFFER_SIZE)
+                    output.flush()
+                    fos.fd.sync()
+                }
+            }
+            if (!tmpFile.renameTo(file)) {
+                throw IOException("Atomic rename failed; ${file.name} was left unchanged")
+            }
+            return true
+        } finally {
+            if (tmpFile.exists()) {
+                tmpFile.delete()
+            }
+        }
+    }
+
+    /** Re-wrap through [KeyProvider.rewrapKeyToSymmetricUdr], holding the whole file in memory. */
+    private fun rewrapFileInMemory(file: File): Boolean {
+        val fileBytes = file.readBytes()
+        if (fileBytes.size <= providerHeader.size) return false
+        val header = fileBytes.copyOfRange(0, providerHeader.size)
+        val actualCiphertext = fileBytes.copyOfRange(providerHeader.size, fileBytes.size)
+        if (!header.contentEquals(providerHeader)) return false
+
+        val newCiphertext = keyProvider.rewrapKeyToSymmetricUdr(actualCiphertext)
+        val tmpFile = File(file.parentFile, "${file.name}.${UUID.randomUUID()}.rewrap.tmp")
+        try {
+            tmpFile.writeBytes(providerHeader + newCiphertext)
+            if (!tmpFile.renameTo(file)) {
+                throw IOException("Atomic rename failed; ${file.name} was left unchanged")
+            }
+        } finally {
+            if (tmpFile.exists()) {
+                tmpFile.delete()
+            }
+        }
+        return true
     }
 
     /**
@@ -244,14 +289,11 @@ class TinkEncryptionProvider(
         targetDir.listFiles()?.forEach { file ->
             if (file.isFile && !file.name.endsWith(".tmp")) {
                 try {
-                    val fileBytes = file.readBytes()
-                    if (fileBytes.size > providerHeader.size) {
-                        val header = fileBytes.copyOfRange(0, providerHeader.size)
-                        val actualCiphertext = fileBytes.copyOfRange(providerHeader.size, fileBytes.size)
-                        if (header.contentEquals(providerHeader) && keyProvider.needsRewrap(actualCiphertext[0])) {
-                            if (rewrapFileKey(Uri.fromFile(file))) {
-                                rewrappedCount++
-                            }
+                    // Only the provider header and the format byte are read to decide.
+                    val formatByte = peekFormatByte(file)
+                    if (formatByte != null && keyProvider.needsRewrap(formatByte)) {
+                        if (rewrapFileKey(Uri.fromFile(file))) {
+                            rewrappedCount++
                         }
                     }
                 } catch (e: NotImplementedError) {

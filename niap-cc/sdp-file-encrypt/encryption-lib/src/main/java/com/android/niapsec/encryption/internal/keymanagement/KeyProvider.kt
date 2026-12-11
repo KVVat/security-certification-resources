@@ -17,6 +17,8 @@ package com.android.niapsec.encryption.internal.keymanagement
 
 import com.google.crypto.tink.Aead
 import com.google.crypto.tink.StreamingAead
+import java.io.InputStream
+import java.io.OutputStream
 
 /**
  * A common interface for key providers, allowing different underlying key management
@@ -38,6 +40,17 @@ interface KeyProvider {
 
     //new methods for rewrapping with UDR symmetric keys
     fun rewrapKeyToSymmetricUdr(encryptedDek: ByteArray): ByteArray
+
+    /**
+     * [FDP_DAR_EXT.2.4] Streaming re-wrap of one file envelope, used for files so that memory use
+     * does not depend on the file size. [input] is positioned right after the provider header.
+     * The provider reads only the envelope header from [input], writes the new (symmetric) envelope
+     * header to [output] and returns true; the content that follows stays unread in [input] and the
+     * caller copies it unchanged. Returns false, without reading or writing anything, if the
+     * provider does not support this (default); the caller then uses [rewrapKeyToSymmetricUdr].
+     * Called only for envelopes for which [needsRewrap] is true.
+     */
+    fun rewrapEnvelopeHeader(input: InputStream, output: OutputStream): Boolean = false
 
     fun isSymmetricallyWrapped(encryptedDek: ByteArray): Boolean
 
