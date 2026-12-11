@@ -15,6 +15,7 @@
  */
 package com.android.niapsec.encryption.internal
 
+import com.android.niapsec.encryption.api.ProtectedDataTooLargeException
 import com.android.niapsec.encryption.tools.CleanSecretKeySpec
 import java.io.IOException
 import java.io.InputStream
@@ -23,6 +24,59 @@ import java.security.SecureRandom
 import javax.crypto.Cipher
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
+
+/** An encrypting stream that can be discarded without producing output (it zeroizes what it holds). */
+internal interface AbortableOutputStream {
+    fun abort()
+}
+
+/**
+ * [B-6] Passes writes to [delegate] (an [AbortableOutputStream] that buffers the plaintext until
+ * close) up to [limit] bytes. A write that would exceed the limit aborts [delegate], runs
+ * [onAbort] (deletes the partial file) and throws [ProtectedDataTooLargeException], instead of
+ * letting the buffer run the app out of memory.
+ */
+internal class PlaintextLimitOutputStream(
+    private val delegate: OutputStream,
+    private val limit: Long,
+    private val onAbort: () -> Unit
+) : OutputStream() {
+    private var written = 0L
+    private var aborted = false
+
+    override fun write(b: Int) {
+        reserve(1)
+        delegate.write(b)
+        written++
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        reserve(len)
+        delegate.write(b, off, len)
+        written += len
+    }
+
+    private fun reserve(len: Int) {
+        if (aborted) throw IOException("Stream aborted")
+        if (written + len > limit) {
+            aborted = true
+            try {
+                (delegate as AbortableOutputStream).abort()
+            } finally {
+                onAbort()
+            }
+            throw ProtectedDataTooLargeException(limit)
+        }
+    }
+
+    override fun flush() {
+        if (!aborted) delegate.flush()
+    }
+
+    override fun close() {
+        if (!aborted) delegate.close()
+    }
+}
 
 /**
  * Memory-zeroizing [OutputStream] replacement for [java.io.ByteArrayOutputStream].
@@ -137,7 +191,7 @@ internal class ZeroizingCipherEncryptOutputStream(
     private val downstream: OutputStream,
     private val dataCipher: Cipher,
     private val keySpec: CleanSecretKeySpec?
-) : OutputStream() {
+) : OutputStream(), AbortableOutputStream {
     private val plainBuffer = ZeroizingByteArrayOutputStream(256)
     private var closed = false
 
@@ -149,6 +203,22 @@ internal class ZeroizingCipherEncryptOutputStream(
     override fun write(b: ByteArray, off: Int, len: Int) {
         if (closed) throw IOException("Stream already closed")
         plainBuffer.write(b, off, len)
+    }
+
+    /** Discards the stream without encrypting: zeroizes the buffer and the key, closes [downstream]. */
+    override fun abort() {
+        if (closed) return
+        closed = true
+        try {
+            plainBuffer.zeroize()
+            keySpec?.let { if (!it.isDestroyed) it.destroy() }
+            clearCipherState(dataCipher)
+        } finally {
+            try {
+                downstream.close()
+            } catch (_: IOException) {
+            }
+        }
     }
 
     override fun close() {

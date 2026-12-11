@@ -41,6 +41,10 @@ import java.io.OutputStream
  *   while the device was locked re-wraps its key to the symmetric unlocked-only format first, if
  *   the device is unlocked. This applies to [decryptFromFile] and [decryptFromFileStream];
  *   strings are not re-wrapped.
+ * @param maxBufferedPlaintextBytes Largest plaintext that one [encryptToFile] or
+ *   [encryptToFileStream] holds in memory (both encrypt the whole file at `close()`, using several
+ *   times its size at the peak). A larger write throws [ProtectedDataTooLargeException] and leaves
+ *   no file, instead of running the app out of memory. Default: [defaultMaxBufferedPlaintextBytes].
  */
 class EncryptionManager(
     context: Context,
@@ -51,6 +55,7 @@ class EncryptionManager(
     lockStatePollIntervalMs: Long = 100,
     rewrapOnRead: Boolean = true,
     envelopeMode: RawHybridEnvelopeMode = RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK,
+    maxBufferedPlaintextBytes: Long = defaultMaxBufferedPlaintextBytes(),
     private val encryptionProvider: EncryptionProvider = TinkEncryptionProvider(context,
         when (providerType) {
             KeyProviderType.RAW ->
@@ -68,9 +73,21 @@ class EncryptionManager(
             KeyProviderType.RAW_HYBRID -> "EHBR".toByteArray()
             KeyProviderType.NONE -> "NONE".toByteArray()
         },
-        rewrapOnRead
+        rewrapOnRead,
+        maxBufferedPlaintextBytes
     )
 ) {
+
+    companion object {
+        /**
+         * Default of `maxBufferedPlaintextBytes`: 1/16 of the app's Java heap limit
+         * ([Runtime.maxMemory]), at least 4 MB (16 MB with the common 256 MB limit). The in-memory
+         * path needs up to about 7 times the plaintext at its peak, the stream path about 4 times.
+         */
+        @JvmStatic
+        fun defaultMaxBufferedPlaintextBytes(): Long =
+            (Runtime.getRuntime().maxMemory() / 16).coerceAtLeast(4L * 1024 * 1024)
+    }
 
     fun destroy() {
         encryptionProvider.destroy()
@@ -82,7 +99,8 @@ class EncryptionManager(
 
     /**
      * Encrypts a file using in-memory processing.
-     * Suitable for small files.
+     * Suitable for small files. Writes beyond `maxBufferedPlaintextBytes` throw
+     * [ProtectedDataTooLargeException].
      */
     fun encryptToFile(file: File): OutputStream {
         val encryptedContent = encryptionProvider.encrypt(file);
@@ -97,8 +115,10 @@ class EncryptionManager(
     }
 
     /**
-     * Encrypts a file using streaming processing.
-     * Suitable for large files. Throws UnsupportedOperationException if the provider doesn't support streaming.
+     * Encrypts a file using streaming processing. Throws UnsupportedOperationException if the
+     * provider doesn't support streaming. For RAW_HYBRID the plaintext is still buffered until
+     * `close()` (full streaming is planned), so writes beyond `maxBufferedPlaintextBytes` throw
+     * [ProtectedDataTooLargeException].
      */
     fun encryptToFileStream(file: File): OutputStream {
         return encryptionProvider.encryptStream(file)
@@ -200,5 +220,25 @@ class EncryptionManager(
      */
     fun sweepAndRewrapDirectory(targetDir: File): Int {
         return encryptionProvider.sweepAndRewrapDirectory(targetDir)
+    }
+
+    /**
+     * Like [sweepAndRewrapDirectory], with a time budget: no new file is started after
+     * [maxDurationMs] milliseconds (0 = no limit). Each re-wrap takes about a second because of the
+     * Keystore residue workaround, so a large backlog (for example after many messages arrived
+     * while the device was locked) can be processed over several sweeps; a file that is opened in
+     * between is re-wrapped on read. The sweep also stops, instead of crashing, if memory runs out.
+     * Files that cannot be re-wrapped are left unchanged and retried by a later sweep.
+     */
+    fun sweepAndRewrapDirectory(targetDir: File, maxDurationMs: Long): SweepResult {
+        return encryptionProvider.sweepAndRewrapDirectory(targetDir, maxDurationMs)
+    }
+
+    /**
+     * Counts the files in [targetDir] that still wait for a re-wrap, reading only their first
+     * bytes. Apps can use it as a quota for data received while the device is locked.
+     */
+    fun pendingRewrap(targetDir: File): PendingRewrap {
+        return encryptionProvider.pendingRewrap(targetDir)
     }
 }

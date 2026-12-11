@@ -19,6 +19,9 @@ package com.android.niapsec.encryption.internal
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import com.android.niapsec.encryption.api.PendingRewrap
+import com.android.niapsec.encryption.api.ProtectedDataTooLargeException
+import com.android.niapsec.encryption.api.SweepResult
 import com.android.niapsec.encryption.internal.keymanagement.KeyProvider
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -41,7 +44,12 @@ class TinkEncryptionProvider(
      * that were written while the device was locked to the symmetric unlocked-only format, if the
      * device is unlocked and the provider re-wraps at all. Strings are never re-wrapped.
      */
-    private val rewrapOnRead: Boolean = true
+    private val rewrapOnRead: Boolean = true,
+    /**
+     * [B-6] Largest plaintext that [encrypt] and a buffering [encryptStream] hold in memory for one
+     * file. A larger write throws [ProtectedDataTooLargeException] and deletes the partial file.
+     */
+    private val maxBufferedPlaintextBytes: Long = Long.MAX_VALUE
 ) : EncryptionProvider {
 
     private companion object {
@@ -65,11 +73,28 @@ class TinkEncryptionProvider(
             private var closed = false
 
             override fun write(b: Int) {
+                reserve(1)
                 buffer.write(b)
             }
 
             override fun write(b: ByteArray, off: Int, len: Int) {
+                reserve(len)
                 buffer.write(b, off, len)
+            }
+
+            /** [B-6] Fails cleanly (buffer zeroized, partial file deleted) instead of running out of memory. */
+            private fun reserve(len: Int) {
+                if (closed) throw IOException("Stream already closed")
+                if (buffer.size.toLong() + len > maxBufferedPlaintextBytes) {
+                    closed = true
+                    buffer.zeroize()
+                    try {
+                        fileOutputStream.close()
+                    } catch (_: IOException) {
+                    }
+                    file.delete()
+                    throw ProtectedDataTooLargeException(maxBufferedPlaintextBytes)
+                }
             }
 
             override fun close() {
@@ -113,7 +138,13 @@ class TinkEncryptionProvider(
         val fileOutputStream = FileOutputStream(file)
         try {
             fileOutputStream.write(providerHeader)
-            return streamingAead.newEncryptingStream(fileOutputStream, providerHeader)
+            val stream = streamingAead.newEncryptingStream(fileOutputStream, providerHeader)
+            // [B-6] A stream that buffers the whole plaintext until close() gets the in-memory limit.
+            return if (stream is AbortableOutputStream) {
+                PlaintextLimitOutputStream(stream, maxBufferedPlaintextBytes) { file.delete() }
+            } else {
+                stream
+            }
         } catch (e: Exception) {
             fileOutputStream.close()
             throw e
@@ -161,7 +192,16 @@ class TinkEncryptionProvider(
         return String(plaintext)
     }
 
-    override fun rewrapFileKey(fileUri: Uri): Boolean {
+    override fun rewrapFileKey(fileUri: Uri): Boolean = try {
+        rewrapFileKeyLettingOomThrough(fileUri)
+    } catch (e: OutOfMemoryError) {
+        // [B-6] Never crash the app for a re-wrap: the file stays as it was and is retried later.
+        Log.e(TAG, "Out of memory while re-wrapping ${fileUri.path}; the file was left unchanged")
+        false
+    }
+
+    /** [rewrapFileKey] without the OutOfMemoryError handling, so that a sweep can stop on it. */
+    private fun rewrapFileKeyLettingOomThrough(fileUri: Uri): Boolean {
         val path = fileUri.path ?: return false
         val file = File(path)
         if (!file.exists() || !file.isFile) return false
@@ -283,27 +323,72 @@ class TinkEncryptionProvider(
         sweepAndRewrapDirectory(context.filesDir)
     }
 
-    override fun sweepAndRewrapDirectory(targetDir: File): Int {
-        if (!targetDir.exists() || !targetDir.isDirectory) return 0
-        var rewrappedCount = 0
+    override fun sweepAndRewrapDirectory(targetDir: File): Int =
+        sweepAndRewrapDirectory(targetDir, 0L).rewrapped
+
+    /**
+     * [FDP_DAR_EXT.2.4] / [B-6] Re-wraps the pending files in [targetDir] one by one. Stops starting
+     * new files after [maxDurationMs] (0 = no limit), so that a large backlog can be processed in
+     * several sweeps (each re-wrap costs about one second because of the residue flush; files that
+     * are opened in between are re-wrapped on read). Stops on OutOfMemoryError instead of crashing.
+     * A file that fails is left unchanged and counted as failed; a later sweep retries it.
+     */
+    override fun sweepAndRewrapDirectory(targetDir: File, maxDurationMs: Long): SweepResult {
+        if (!targetDir.exists() || !targetDir.isDirectory) return SweepResult(0, 0, 0, false)
+        val deadline = if (maxDurationMs > 0) System.nanoTime() + maxDurationMs * 1_000_000L else Long.MAX_VALUE
+        var rewrapped = 0
+        var failed = 0
+        var stoppedEarly = false
+        val files = targetDir.listFiles() ?: return SweepResult(0, 0, 0, false)
+        for (file in files) {
+            if (!file.isFile || file.name.endsWith(".tmp")) continue
+            if (System.nanoTime() > deadline) {
+                stoppedEarly = true
+                break
+            }
+            try {
+                // Only the provider header and the format byte are read to decide.
+                val formatByte = peekFormatByte(file)
+                if (formatByte != null && keyProvider.needsRewrap(formatByte)) {
+                    if (rewrapFileKeyLettingOomThrough(Uri.fromFile(file))) rewrapped++ else failed++
+                }
+            } catch (e: NotImplementedError) {
+                return SweepResult(rewrapped, failed, 0, false)
+            } catch (e: OutOfMemoryError) {
+                Log.e(TAG, "Sweep stopped: out of memory at ${file.name}; the file was left unchanged")
+                failed++
+                stoppedEarly = true
+                break
+            } catch (e: Exception) {
+                Log.w(TAG, "Sweep skipped file: ${file.name}", e)
+                failed++
+            }
+        }
+        val remaining = try {
+            pendingRewrap(targetDir).files
+        } catch (t: Throwable) {
+            failed
+        }
+        return SweepResult(rewrapped, failed, remaining, stoppedEarly)
+    }
+
+    override fun pendingRewrap(targetDir: File): PendingRewrap {
+        var files = 0
+        var bytes = 0L
         targetDir.listFiles()?.forEach { file ->
             if (file.isFile && !file.name.endsWith(".tmp")) {
-                try {
-                    // Only the provider header and the format byte are read to decide.
-                    val formatByte = peekFormatByte(file)
-                    if (formatByte != null && keyProvider.needsRewrap(formatByte)) {
-                        if (rewrapFileKey(Uri.fromFile(file))) {
-                            rewrappedCount++
-                        }
-                    }
-                } catch (e: NotImplementedError) {
-                    return 0
+                val formatByte = try {
+                    peekFormatByte(file)
                 } catch (e: Exception) {
-                    Log.w(TAG, "Sweep skipped file: ${file.name}", e)
+                    null
+                }
+                if (formatByte != null && keyProvider.needsRewrap(formatByte)) {
+                    files++
+                    bytes += file.length()
                 }
             }
         }
-        return rewrappedCount
+        return PendingRewrap(files, bytes)
     }
 
     override fun destroy() {

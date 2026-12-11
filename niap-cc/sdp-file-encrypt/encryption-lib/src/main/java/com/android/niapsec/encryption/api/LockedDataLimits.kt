@@ -1,0 +1,58 @@
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.android.niapsec.encryption.api
+
+import java.io.IOException
+
+/**
+ * Thrown by the stream returned from [EncryptionManager.encryptToFile] or
+ * [EncryptionManager.encryptToFileStream] when one file would need more plaintext in memory than
+ * [limitBytes] ([EncryptionManager]'s `maxBufferedPlaintextBytes`).
+ *
+ * Both paths currently encrypt the whole file at `close()`, so the plaintext is buffered in memory
+ * (several times its size at the peak). The limit makes a too-large file fail early and cleanly
+ * instead of running the app out of memory. When it is thrown, the buffered plaintext has been
+ * zeroized and the partially written file has been deleted. An app that receives large data while
+ * the device is locked can, for example, postpone that download until the device is unlocked.
+ */
+class ProtectedDataTooLargeException(val limitBytes: Long) : IOException(
+    "The plaintext of one file exceeds the in-memory limit of $limitBytes bytes; the file was not written"
+)
+
+/**
+ * Result of [EncryptionManager.sweepAndRewrapDirectory] with a time budget.
+ *
+ * @property rewrapped Files re-wrapped to the symmetric scheme by this sweep.
+ * @property failed Files that needed a re-wrap but could not be re-wrapped (left unchanged; a later
+ *   sweep or the first read retries them).
+ * @property remaining Files that still need a re-wrap after this sweep (failed ones and those not
+ *   reached before the budget ran out or the sweep stopped).
+ * @property stoppedEarly True if the sweep stopped before visiting every file, because the time
+ *   budget ran out or memory ran low.
+ */
+data class SweepResult(
+    val rewrapped: Int,
+    val failed: Int,
+    val remaining: Int,
+    val stoppedEarly: Boolean
+)
+
+/**
+ * Files in a directory that still wait for a re-wrap (written while the device was locked), from
+ * [EncryptionManager.pendingRewrap]. Apps can use it as a quota for data received while locked.
+ */
+data class PendingRewrap(val files: Int, val bytes: Long)

@@ -320,28 +320,37 @@ class RawHybridKeyProvider(
         val threads = RawHybridDiagnostics.flushParallelThreads.coerceIn(1, 16)
         val rounds = RawHybridDiagnostics.flushRoundsPerThread.coerceIn(1, 16)
         val startTime = System.nanoTime()
+        val startLatch = CountDownLatch(1)
         try {
             val completed = AtomicInteger(0)
-            val startLatch = CountDownLatch(1)
             val doneLatch = CountDownLatch(threads)
-            repeat(threads) {
-                Thread {
-                    try {
-                        val burst = prepare(completed, rounds)
-                        startLatch.await()
-                        burst()
-                    } catch (_: Exception) {
-                    } finally {
-                        doneLatch.countDown()
-                    }
-                }.start()
+            var started = 0
+            try {
+                repeat(threads) {
+                    Thread {
+                        try {
+                            val burst = prepare(completed, rounds)
+                            startLatch.await()
+                            burst()
+                        } catch (_: Throwable) {
+                            // [B-6] Best effort: an error here (including OutOfMemoryError) must not
+                            // become an uncaught exception that kills the app.
+                        } finally {
+                            doneLatch.countDown()
+                        }
+                    }.start()
+                    started++
+                }
+            } finally {
+                // Release the threads that did start, even if creating another one failed.
+                startLatch.countDown()
+                repeat(threads - started) { doneLatch.countDown() }
             }
-            startLatch.countDown()
             doneLatch.await(FLUSH_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             val elapsedMs = (System.nanoTime() - startTime) / 1_000_000
             Log.d("KMD", "$kind residue flush: ${completed.get()}/${threads * rounds} dummy ops in ${elapsedMs}ms")
-        } catch (e: Exception) {
-            Log.w("KMD", "$kind residue flush failed (ignored)", e)
+        } catch (t: Throwable) {
+            Log.w("KMD", "$kind residue flush failed (ignored)", t)
         }
     }
 

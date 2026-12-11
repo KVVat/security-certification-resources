@@ -71,8 +71,10 @@ class RawHybridRewrapLoadTest {
         context = InstrumentationRegistry.getInstrumentation().targetContext
         val keyguard = context.getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         assumeFalse("The re-wrap needs the device to be unlocked", keyguard.isDeviceLocked)
+        // The writer needs files larger than the default in-memory limit; the re-wrap itself streams.
         manager = EncryptionManager(
-            context, "android-keystore://rewrap_load_${UUID.randomUUID()}", KeyProviderType.RAW_HYBRID, true
+            context, "android-keystore://rewrap_load_${UUID.randomUUID()}", KeyProviderType.RAW_HYBRID, true,
+            maxBufferedPlaintextBytes = 256 * MB
         )
         workDir = File(context.cacheDir, "rewrap_load_${UUID.randomUUID()}").apply { mkdirs() }
     }

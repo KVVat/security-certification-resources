@@ -17,6 +17,8 @@
 package com.android.niapsec.encryption.internal
 
 import android.net.Uri
+import com.android.niapsec.encryption.api.PendingRewrap
+import com.android.niapsec.encryption.api.SweepResult
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -69,6 +71,15 @@ interface EncryptionProvider {
      * UDR scheme, returning the count of files transitioned during this sweep.
      */
     fun sweepAndRewrapDirectory(targetDir: File): Int
+
+    /**
+     * Like [sweepAndRewrapDirectory], but stops starting new files after [maxDurationMs]
+     * (0 = no limit) or when memory runs low, and reports what is left.
+     */
+    fun sweepAndRewrapDirectory(targetDir: File, maxDurationMs: Long): SweepResult
+
+    /** Counts the files in [targetDir] that still need a re-wrap, reading only their first bytes. */
+    fun pendingRewrap(targetDir: File): PendingRewrap
 
     /**
      * Destroys any cryptographic material associated with this provider.
