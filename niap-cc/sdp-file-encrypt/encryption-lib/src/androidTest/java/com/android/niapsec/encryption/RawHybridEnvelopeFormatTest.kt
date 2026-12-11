@@ -274,6 +274,37 @@ class RawHybridEnvelopeFormatTest {
         }.toByteArray()
         val lf = File(testDir, "legacy02.enc").also { it.writeBytes(legacy) }
         assertRejected(manager, lf, "The earlier 0x02 layout")
+        // Layout before segmented content: 12-byte data IV and one GCM operation over the whole content
+        val unsegmented = ByteArrayOutputStream().also { bos ->
+            DataOutputStream(bos).use { out ->
+                out.write("EHBR".toByteArray(Charsets.US_ASCII)); out.writeByte(0x02)
+                out.writeInt(158); out.write(ByteArray(158))
+                out.writeInt(32); out.write(ByteArray(32))
+                out.writeInt(48); out.write(ByteArray(48))
+                out.writeInt(12); out.write(ByteArray(12))
+                out.writeInt(12); out.write(ByteArray(12))
+                out.write(ByteArray(48))
+            }
+        }.toByteArray()
+        val uf = File(testDir, "unsegmented02.enc").also { it.writeBytes(unsegmented) }
+        assertRejected(manager, uf, "The layout before segmented content")
+    }
+
+    @Test
+    fun streamAndInMemoryApis_readEachOthersFiles() {
+        // [B-2] One on-disk layout: segmented content, whichever API wrote the file.
+        val manager = createManager(newAlias())
+        val text = "x".repeat(200_000) // more than three 64 KiB segments
+        val s = File(testDir, "stream.enc").also { writeStream(manager, it, text) }
+        val a = File(testDir, "aead.enc").also { writeAead(manager, it, text) }
+        assertEquals(text, readAead(manager, s))
+        assertEquals(text, readStream(manager, a))
+        assertEquals(s.length(), a.length())
+        val l = File(testDir, "locked_stream.enc").also { lockedWrite { writeStream(manager, it, text) } }
+        assertEquals(ASYMMETRIC, formatOf(l))
+        assertEquals(text, readAead(manager, l))
+        assertEquals("Re-wrapped on read", SYMMETRIC, formatOf(l))
+        assertEquals(text, readStream(manager, l))
     }
 
     @Test

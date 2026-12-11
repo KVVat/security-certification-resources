@@ -28,8 +28,9 @@ import com.android.niapsec.encryption.api.ProtectedDataUnavailableException
 import com.android.niapsec.encryption.api.RawHybridEnvelopeMode
 import com.android.niapsec.encryption.api.RawHybridKeyPolicy
 import com.android.niapsec.encryption.internal.HeapResidueSweeper
-import com.android.niapsec.encryption.internal.ZeroizingCipherDecryptInputStream
-import com.android.niapsec.encryption.internal.ZeroizingCipherEncryptOutputStream
+import com.android.niapsec.encryption.internal.SegmentedDecryptInputStream
+import com.android.niapsec.encryption.internal.SegmentedEncryptOutputStream
+import com.android.niapsec.encryption.internal.SegmentedGcm
 import com.android.niapsec.encryption.internal.clearCipherState
 import com.android.niapsec.encryption.tools.CleanSecretKeySpec
 import com.android.niapsec.encryption.tools.RawHybridDiagnostics
@@ -74,7 +75,8 @@ import javax.crypto.spec.GCMParameterSpec
  * The first byte after the 4-byte provider header (`EHBR`) identifies the envelope
  * ([RawHybridFormat]): bits 5-0 are the algorithm suite and bits 7-6 the key policy. In every
  * envelope the content is encrypted in the app with a random per-file AES-256 DEK using
- * AES-256-GCM; only the wrapping of the DEK differs.
+ * AES-256-GCM over 64 KiB segments ([SegmentedGcm]), so that the stream API uses constant memory;
+ * only the wrapping of the DEK differs.
  *
  * | Suite | Name                | Written                                       | DEK wrapping                                                                 |
  * |-------|---------------------|-----------------------------------------------|------------------------------------------------------------------------------|
@@ -200,7 +202,6 @@ class RawHybridKeyProvider(
         private const val DEK_SIZE_BITS = 256
         private const val DEK_SIZE_BYTES = DEK_SIZE_BITS / 8
         private const val KEK_SIZE_BYTES = 32
-        private const val DATA_CIPHER = "AES/GCM/NoPadding"
         private const val GCM_TAG_LENGTH_BITS = 128
 
         /** Size of the random per-file salt of the 0x02 KEK derivation (FCS_CKM_EXT.6). */
@@ -421,6 +422,9 @@ class RawHybridKeyProvider(
 
     private fun newSalt(): ByteArray = ByteArray(SALT_SIZE_BYTES).also { secureRandom.nextBytes(it) }
 
+    /** Random nonce prefix of the segmented content ([SegmentedGcm]). */
+    private fun newNoncePrefix(): ByteArray = ByteArray(SegmentedGcm.NONCE_PREFIX_SIZE).also { secureRandom.nextBytes(it) }
+
     // ------------------------------------------------------------------------------------------
     // Residue flush (WORKAROUND [FCS_CKM_EXT.4])
     // ------------------------------------------------------------------------------------------
@@ -579,10 +583,10 @@ class RawHybridKeyProvider(
      * [RawHybridEnvelopeMode.ECDH_ONLY], or if the symmetric envelope fails (for example when the
      * user-authentication policy needs a new authentication). The key policy bits stay the same.
      */
-    private fun sealDekForCurrentLockState(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
+    private fun sealDekForCurrentLockState(dek: ByteArray, noncePrefix: ByteArray, op: String): EnvelopeHeader {
         if (envelopeMode == RawHybridEnvelopeMode.SYMMETRIC_AFTER_UNLOCK && !isDeviceLockedReliably()) {
             try {
-                return sealDekSymmetric(dek, dataIv, op)
+                return sealDekSymmetric(dek, noncePrefix, op)
             } catch (e: ProtectedDataUnavailableException) {
                 // Expected with the user-authentication policy after the authentication timeout.
                 Log.i(TAG, "$op: symmetric key unavailable (${e.reason}), using the asymmetric envelope")
@@ -590,7 +594,7 @@ class RawHybridKeyProvider(
                 Log.w(TAG, "$op: symmetric envelope unavailable, using the asymmetric one: ${e.javaClass.simpleName}")
             }
         }
-        return sealDekAsymmetric(dek, dataIv, op)
+        return sealDekAsymmetric(dek, noncePrefix, op)
     }
 
     /** A symmetric DEK wrap that Keystore has begun ([beginSymmetricWrap]); no secret has been sent yet. */
@@ -619,11 +623,11 @@ class RawHybridKeyProvider(
      * Finishes [wrap] with [dek]: the DEK is sent to Keystore, and the residue flush runs right
      * after. [dek] is not modified.
      */
-    private fun finishSymmetricWrap(wrap: BegunSymmetricWrap, dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
+    private fun finishSymmetricWrap(wrap: BegunSymmetricWrap, dek: ByteArray, noncePrefix: ByteArray, op: String): EnvelopeHeader {
         try {
             val wrapIv = wrap.cipher.iv
             val wrappedDek = keystoreCall(wrap.policyBits) { wrap.cipher.doFinal(dek) }
-            return EnvelopeHeader(wrap.format, null, null, wrappedDek, wrapIv, dataIv)
+            return EnvelopeHeader(wrap.format, null, null, wrappedDek, wrapIv, noncePrefix)
         } finally {
             SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(wrap.format)} =====")
             flushKeystoreAesResidue(wrap.aesKey)
@@ -636,15 +640,15 @@ class RawHybridKeyProvider(
      * with the Keystore AES key of the configured policy. Needs the device unlocked (UDR) and, for
      * 0x43, a recent user authentication. [dek] is not modified.
      */
-    private fun sealDekSymmetric(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader =
-        finishSymmetricWrap(beginSymmetricWrap(), dek, dataIv, op)
+    private fun sealDekSymmetric(dek: ByteArray, noncePrefix: ByteArray, op: String): EnvelopeHeader =
+        finishSymmetricWrap(beginSymmetricWrap(), dek, noncePrefix, op)
 
     /**
      * Wraps [dek] in a new asymmetric envelope (0x02, or 0x42 with the user-authentication policy)
      * with only the DE-cached public key of the configured policy. Works while locked and before
      * the first unlock, because no Keystore secret is used. [dek] is not modified.
      */
-    private fun sealDekAsymmetric(dek: ByteArray, dataIv: ByteArray, op: String): EnvelopeHeader {
+    private fun sealDekAsymmetric(dek: ByteArray, noncePrefix: ByteArray, op: String): EnvelopeHeader {
         val keySet = writeKeySet
         val format = RawHybridFormat.compose(RawHybridFormat.SUITE_ASYMMETRIC, keySet.policyBits)
         val recipientPubKey = loadRecipientPublicKey(keySet)
@@ -674,7 +678,7 @@ class RawHybridKeyProvider(
             val wrapIv = wrapCipher.iv
             wrapCipher.updateAAD(wrapAad(format, salt))
             val wrappedDek = wrapCipher.doFinal(dek)
-            return EnvelopeHeader(format, ephemeralPublicKey, salt, wrappedDek, wrapIv, dataIv)
+            return EnvelopeHeader(format, ephemeralPublicKey, salt, wrappedDek, wrapIv, noncePrefix)
         } finally {
             SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(format)} =====")
             SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
@@ -783,54 +787,57 @@ class RawHybridKeyProvider(
     // ------------------------------------------------------------------------------------------
 
     private val rawHybridAead: Aead = object : Aead {
+        /**
+         * In-memory API: [plaintext] is already in memory, so all segments are sealed into one
+         * output array (envelope header followed by the segmented content, see [SegmentedGcm]).
+         */
         override fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray {
             val dekBytes = ByteArray(DEK_SIZE_BYTES)
             var dekSpec: CleanSecretKeySpec? = null
-            var dataCipher: Cipher? = null
             try {
                 secureRandom.nextBytes(dekBytes)
                 dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-                dataCipher = Cipher.getInstance(DATA_CIPHER)
-                dataCipher.init(Cipher.ENCRYPT_MODE, dekSpec)
-                dataCipher.updateAAD(associatedData)
-                val dataIv = dataCipher.iv
-                val header = sealDekForCurrentLockState(dekBytes, dataIv, "Encrypt")
-                val encryptedContent = dataCipher.doFinal(plaintext)
-                return serializeEnvelope(header, encryptedContent)
+                val noncePrefix = newNoncePrefix()
+                val header = sealDekForCurrentLockState(dekBytes, noncePrefix, "Encrypt")
+                val headerBytes = header.toByteArray()
+                val contentSize = SegmentedGcm.ciphertextSize(plaintext.size.toLong())
+                val out = ByteArray(Math.toIntExact(headerBytes.size + contentSize))
+                headerBytes.copyInto(out)
+                SegmentedGcm.sealAll(dekSpec, noncePrefix, associatedData, plaintext, out, headerBytes.size)
+                return out
             } finally {
                 SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
                 // [FCS_CKM_EXT.4] Explicit zeroization
                 dekBytes.fill(0)
                 dekSpec?.let { if (!it.isDestroyed) it.destroy() }
-                dataCipher?.let { clearCipherState(it) }
             }
         }
 
+        /** In-memory API: verifies every segment before it returns the whole plaintext. */
         override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray): ByteArray {
-            val (header, encryptedContent) = deserializeEnvelope(ciphertext)
+            val input = ByteArrayInputStream(ciphertext)
+            val header = EnvelopeHeader.readFrom(DataInputStream(input))
+            val contentOffset = ciphertext.size - input.available()
             var dekBytes: ByteArray? = null
             var dekSpec: CleanSecretKeySpec? = null
-            val dataCipher = Cipher.getInstance(DATA_CIPHER)
             try {
                 dekBytes = unsealDek(header, "Decrypt")
                 dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-                dataCipher.init(Cipher.DECRYPT_MODE, dekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.dataIv))
-                dataCipher.updateAAD(associatedData)
-                return dataCipher.doFinal(encryptedContent)
+                return SegmentedGcm.openAll(
+                    dekSpec, header.noncePrefix, associatedData, ciphertext, contentOffset, ciphertext.size - contentOffset
+                )
             } finally {
                 SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
                 // [FCS_CKM_EXT.4] Explicit zeroization
                 dekBytes?.fill(0)
                 dekSpec?.let { if (!it.isDestroyed) it.destroy() }
-                // Also overwrites the cipher's cached key state
-                clearCipherState(dataCipher)
                 header.ephemeralPublicKey?.fill(0)
             }
         }
     }
 
     // ------------------------------------------------------------------------------------------
-    // StreamingAead (same on-disk layout as the Aead path)
+    // StreamingAead (same on-disk layout as the Aead path; constant memory)
     // ------------------------------------------------------------------------------------------
 
     private val rawHybridStreamingAead: StreamingAead = object : StreamingAead {
@@ -855,64 +862,56 @@ class RawHybridKeyProvider(
             TODO("Not yet implemented")
         }
 
+        /**
+         * Writes the envelope header, then returns a stream that encrypts the content segment by
+         * segment ([SegmentedEncryptOutputStream]): memory use does not depend on the file size.
+         */
         override fun newEncryptingStream(ciphertext: OutputStream, associatedData: ByteArray): OutputStream {
             val dekBytes = ByteArray(DEK_SIZE_BYTES)
             var dekSpec: CleanSecretKeySpec? = null
-            var dataCipher: Cipher? = null
             var streamReturned = false
             try {
                 secureRandom.nextBytes(dekBytes)
                 dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-                dataCipher = Cipher.getInstance(DATA_CIPHER)
-                dataCipher.init(Cipher.ENCRYPT_MODE, dekSpec)
-                dataCipher.updateAAD(associatedData)
-                // The header is complete before anything is written, so a failed 0x03 attempt
-                // can fall back to 0x02 without leaving a partial header in the output.
-                val header = sealDekForCurrentLockState(dekBytes, dataCipher.iv, "Stream Encrypt")
+                val noncePrefix = newNoncePrefix()
+                // The header is complete before anything is written, so a failed symmetric attempt
+                // can fall back to the asymmetric envelope without a partial header in the output.
+                val header = sealDekForCurrentLockState(dekBytes, noncePrefix, "Stream Encrypt")
                 val dos = DataOutputStream(ciphertext)
                 header.writeTo(dos)
                 dos.flush()
-
-                // [FCS_CKM_EXT.4] Defer DEK destruction until stream close() so lazy JCA/Conscrypt
-                // AEAD context initialization does not read a zeroed key buffer.
-                val keySpecForClose = dekSpec
+                // [FCS_CKM_EXT.4] The DEK copy in dekSpec is destroyed when the stream is closed.
+                val stream = SegmentedEncryptOutputStream(ciphertext, dekSpec, noncePrefix, associatedData)
                 streamReturned = true
-                return ZeroizingCipherEncryptOutputStream(ciphertext, dataCipher, keySpecForClose)
+                return stream
             } finally {
                 SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
                 dekBytes.fill(0)
-                if (!streamReturned) {
-                    dekSpec?.let { if (!it.isDestroyed) it.destroy() }
-                    dataCipher?.let { clearCipherState(it) }
-                }
+                if (!streamReturned) dekSpec?.let { if (!it.isDestroyed) it.destroy() }
             }
         }
 
+        /**
+         * Reads the envelope header and unseals the DEK, then returns a stream that decrypts and
+         * verifies the content segment by segment ([SegmentedDecryptInputStream]).
+         */
         override fun newDecryptingStream(ciphertext: InputStream, associatedData: ByteArray): InputStream {
             // DataInputStream does not read ahead, so the remaining bytes of [ciphertext] are the content.
             val header = EnvelopeHeader.readFrom(DataInputStream(ciphertext))
             var dekBytes: ByteArray? = null
             var dekSpec: CleanSecretKeySpec? = null
-            var dataCipher: Cipher? = null
             var streamReturned = false
             try {
                 dekBytes = unsealDek(header, "Stream Decrypt")
                 dekSpec = CleanSecretKeySpec(dekBytes, DEK_ALGORITHM)
-                dataCipher = Cipher.getInstance(DATA_CIPHER)
-                dataCipher.init(Cipher.DECRYPT_MODE, dekSpec, GCMParameterSpec(GCM_TAG_LENGTH_BITS, header.dataIv))
-                dataCipher.updateAAD(associatedData)
-
-                val keySpecForClose = dekSpec
+                val stream = SegmentedDecryptInputStream(ciphertext, dekSpec, header.noncePrefix, associatedData)
                 streamReturned = true
-                return ZeroizingCipherDecryptInputStream(ciphertext, dataCipher, keySpecForClose)
+                return stream
             } finally {
                 SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
                 dekBytes?.fill(0)
                 header.ephemeralPublicKey?.fill(0)
-                if (!streamReturned) {
-                    dekSpec?.let { if (!it.isDestroyed) it.destroy() }
-                    dataCipher?.let { clearCipherState(it) }
-                }
+                if (!streamReturned) dekSpec?.let { if (!it.isDestroyed) it.destroy() }
             }
         }
     }
@@ -967,7 +966,7 @@ class RawHybridKeyProvider(
         var dekBytes: ByteArray? = null
         try {
             dekBytes = unsealDek(header, "Rewrap")
-            return finishSymmetricWrap(wrap, dekBytes, header.dataIv, "Rewrap")
+            return finishSymmetricWrap(wrap, dekBytes, header.noncePrefix, "Rewrap")
         } finally {
             SecurityAuditLogger.logKeyMaterial("Data Encryption Key (DEK)", dekBytes)
             dekBytes?.fill(0)
@@ -1037,8 +1036,12 @@ class RawHybridKeyProvider(
  * Parsed envelope header. On-disk layout (all lengths are big-endian 32-bit ints), by algorithm
  * suite (bits 5-0 of the format byte; the key policy bits do not change the layout):
  *
- *     0x02 / 0x42 : format | len eph | eph | len salt | salt | len wrapped | wrapped | len wrapIv | wrapIv | len dataIv | dataIv | content
- *     0x03 / 0x43 : format | len wrapped | wrapped | len wrapIv | wrapIv | len dataIv | dataIv | content
+ *     0x02 / 0x42 : format | len eph | eph | len salt | salt | len wrapped | wrapped | len wrapIv | wrapIv | len prefix | prefix | content
+ *     0x03 / 0x43 : format | len wrapped | wrapped | len wrapIv | wrapIv | len prefix | prefix | content
+ *
+ * `prefix` is the 7-byte nonce prefix of the segmented content ([SegmentedGcm]); `content` is the
+ * sequence of segments. Earlier development layouts (a 12-byte data IV and one GCM operation over
+ * the whole content) are rejected.
  */
 private class EnvelopeHeader(
     val format: Byte,
@@ -1046,7 +1049,7 @@ private class EnvelopeHeader(
     val salt: ByteArray?,
     val wrappedDek: ByteArray,
     val wrapIv: ByteArray,
-    val dataIv: ByteArray
+    val noncePrefix: ByteArray
 ) {
     fun writeTo(out: DataOutputStream) {
         out.writeByte(format.toInt())
@@ -1062,13 +1065,20 @@ private class EnvelopeHeader(
         out.write(wrappedDek)
         out.writeInt(wrapIv.size)
         out.write(wrapIv)
-        out.writeInt(dataIv.size)
-        out.write(dataIv)
+        out.writeInt(noncePrefix.size)
+        out.write(noncePrefix)
+    }
+
+    /** The serialized header ([writeTo]). */
+    fun toByteArray(): ByteArray {
+        val bos = ByteArrayOutputStream(serializedSize())
+        DataOutputStream(bos).use { writeTo(it) }
+        return bos.toByteArray()
     }
 
     /** Number of bytes [writeTo] writes. */
     fun serializedSize(): Int {
-        var size = 1 + 4 + wrappedDek.size + 4 + wrapIv.size + 4 + dataIv.size
+        var size = 1 + 4 + wrappedDek.size + 4 + wrapIv.size + 4 + noncePrefix.size
         if (RawHybridFormat.suiteOf(format) == RawHybridFormat.SUITE_ASYMMETRIC) {
             size += 4 + (ephemeralPublicKey?.size ?: 0) + 4 + (salt?.size ?: 0)
         }
@@ -1095,8 +1105,8 @@ private class EnvelopeHeader(
             }
             val wrappedDek = readField(input, "wrapped DEK", 1, MAX_WRAPPED_DEK_BYTES)
             val wrapIv = readField(input, "wrap IV", MIN_IV_BYTES, MAX_IV_BYTES)
-            val dataIv = readField(input, "data IV", MIN_IV_BYTES, MAX_IV_BYTES)
-            return EnvelopeHeader(format, eph, salt, wrappedDek, wrapIv, dataIv)
+            val noncePrefix = readField(input, "nonce prefix", SegmentedGcm.NONCE_PREFIX_SIZE, SegmentedGcm.NONCE_PREFIX_SIZE)
+            return EnvelopeHeader(format, eph, salt, wrappedDek, wrapIv, noncePrefix)
         }
 
         private fun readField(input: DataInputStream, name: String, minLen: Int, maxLen: Int): ByteArray {

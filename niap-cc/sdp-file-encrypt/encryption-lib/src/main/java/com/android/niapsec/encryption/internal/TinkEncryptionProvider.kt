@@ -48,8 +48,9 @@ class TinkEncryptionProvider(
      */
     private val rewrapOnRead: Boolean = true,
     /**
-     * [B-6] Largest plaintext that [encrypt] and a buffering [encryptStream] hold in memory for one
-     * file. A larger write throws [ProtectedDataTooLargeException] and deletes the partial file.
+     * [B-6] Largest plaintext that [encrypt] (in-memory) and a buffering [encryptStream] hold in
+     * memory for one file. A larger write throws [ProtectedDataTooLargeException] and deletes the
+     * partial file. RAW_HYBRID streams do not buffer (segmented content), so the limit does not apply.
      */
     private val maxBufferedPlaintextBytes: Long = Long.MAX_VALUE
 ) : EncryptionProvider {

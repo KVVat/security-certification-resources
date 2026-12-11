@@ -19,15 +19,16 @@ package com.android.niapsec.encryption.api
 import java.io.IOException
 
 /**
- * Thrown by the stream returned from [EncryptionManager.encryptToFile] or
- * [EncryptionManager.encryptToFileStream] when one file would need more plaintext in memory than
- * [limitBytes] ([EncryptionManager]'s `maxBufferedPlaintextBytes`).
+ * Thrown by the stream returned from [EncryptionManager.encryptToFile] (and from
+ * [EncryptionManager.encryptToFileStream] for providers whose stream buffers the whole file) when
+ * one file would need more plaintext in memory than [limitBytes] ([EncryptionManager]'s
+ * `maxBufferedPlaintextBytes`).
  *
- * Both paths currently encrypt the whole file at `close()`, so the plaintext is buffered in memory
+ * The in-memory path encrypts the whole file at `close()`, so the plaintext is buffered in memory
  * (several times its size at the peak). The limit makes a too-large file fail early and cleanly
  * instead of running the app out of memory. When it is thrown, the buffered plaintext has been
- * zeroized and the partially written file has been deleted. An app that receives large data while
- * the device is locked can, for example, postpone that download until the device is unlocked.
+ * zeroized and the partially written file has been deleted. For RAW_HYBRID, the stream API writes
+ * the content in segments with constant memory and has no such limit.
  */
 class ProtectedDataTooLargeException(val limitBytes: Long) : IOException(
     "The plaintext of one file exceeds the in-memory limit of $limitBytes bytes; the file was not written"

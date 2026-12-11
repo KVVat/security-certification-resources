@@ -45,7 +45,8 @@ import kotlin.random.Random
  * Load scenarios for data received while the device is locked (B-6), run with the default limits:
  *
  * - a large attachment (48 MB) while the app already uses 60 MB: before the limit, the in-memory
- *   write ran out of memory; now both write paths fail cleanly above `maxBufferedPlaintextBytes`;
+ *   write ran out of memory. The in-memory API now fails cleanly above `maxBufferedPlaintextBytes`;
+ *   the stream API (segmented content, B-2) writes it with constant memory;
  * - a sweep while the heap is almost full: before, an OutOfMemoryError in a residue-flush thread
  *   killed the process; now nothing escapes;
  * - a backlog of many small files: a sweep with a time budget stops early and reports what is left.
@@ -143,7 +144,7 @@ class RawHybridLockedReceiveLoadTest {
     }
 
     @Test
-    fun largeAttachmentReceivedWhileLockedFailsCleanlyAboveTheLimit() {
+    fun largeAttachmentReceivedWhileLocked_streamsOrFailsCleanlyAboveTheLimit() {
         val sizeMb = intArg("lockedLoadSizeMb", 48)
         val ballastMb = intArg("lockedLoadBallastMb", 60)
         val limitMb = EncryptionManager.defaultMaxBufferedPlaintextBytes() / MB
@@ -153,8 +154,29 @@ class RawHybridLockedReceiveLoadTest {
             Log.i(TAG, "locked write ${if (streaming) "encryptToFileStream" else "encryptToFile"}: " +
                 "$sizeMb MB (limit $limitMb MB), ballast $ballastMb MB, maxHeap ${Runtime.getRuntime().maxMemory() / MB} MB -> " +
                 "peak ${run.peakMb} MB, ${run.ms} ms, error=${run.error}, file exists=${file.exists()}")
-            assertTrue("expected ProtectedDataTooLargeException, got ${run.error}", run.error is ProtectedDataTooLargeException)
-            assertFalse("the partial file must be deleted", file.exists())
+            if (streaming) {
+                // [B-2] Constant memory: no limit for the stream API.
+                assertNull("the stream write must succeed: ${run.error}", run.error)
+                assertTrue("stream write used ${run.peakMb} MB of Java heap", run.peakMb < 12)
+                val expected = ByteArray(MB).also { Random(sizeMb).nextBytes(it) }
+                val buf = ByteArray(MB)
+                manager.decryptFromFileStream(file).use { input ->
+                    repeat(sizeMb) {
+                        var read = 0
+                        while (read < MB) {
+                            val n = input.read(buf, read, MB - read)
+                            assertTrue("short read", n > 0)
+                            read += n
+                        }
+                        assertArrayEquals(expected, buf)
+                    }
+                    assertEquals(-1, input.read())
+                }
+                file.delete()
+            } else {
+                assertTrue("expected ProtectedDataTooLargeException, got ${run.error}", run.error is ProtectedDataTooLargeException)
+                assertFalse("the partial file must be deleted", file.exists())
+            }
             settleHeap()
         }
     }

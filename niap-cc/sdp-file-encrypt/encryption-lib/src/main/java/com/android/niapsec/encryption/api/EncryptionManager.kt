@@ -41,10 +41,12 @@ import java.io.OutputStream
  *   while the device was locked re-wraps its key to the symmetric unlocked-only format first, if
  *   the device is unlocked. This applies to [decryptFromFile] and [decryptFromFileStream];
  *   strings are not re-wrapped.
- * @param maxBufferedPlaintextBytes Largest plaintext that one [encryptToFile] or
- *   [encryptToFileStream] holds in memory (both encrypt the whole file at `close()`, using several
- *   times its size at the peak). A larger write throws [ProtectedDataTooLargeException] and leaves
- *   no file, instead of running the app out of memory. Default: [defaultMaxBufferedPlaintextBytes].
+ * @param maxBufferedPlaintextBytes Largest plaintext that one write through an in-memory API holds
+ *   in memory ([encryptToFile] encrypts the whole file at `close()`, using several times its size at
+ *   the peak). A larger write throws [ProtectedDataTooLargeException] and leaves no file, instead of
+ *   running the app out of memory. Default: [defaultMaxBufferedPlaintextBytes]. For RAW_HYBRID,
+ *   [encryptToFileStream] and [decryptFromFileStream] stream the content in 64 KiB segments with
+ *   constant memory, so this limit does not apply to them.
  * @param keyPolicy RAW_HYBRID only (FIA_UAU_EXT.1): when its keys can be used.
  *   [RawHybridKeyPolicy.UnlockedDeviceRequired] (default) needs the device to be unlocked.
  *   [RawHybridKeyPolicy.UserAuthentication] also needs a user authentication (device credential or
@@ -95,7 +97,7 @@ class EncryptionManager(
         /**
          * Default of `maxBufferedPlaintextBytes`: 1/16 of the app's Java heap limit
          * ([Runtime.maxMemory]), at least 4 MB (16 MB with the common 256 MB limit). The in-memory
-         * path needs up to about 7 times the plaintext at its peak, the stream path about 4 times.
+         * path needs several times the plaintext at its peak.
          */
         @JvmStatic
         fun defaultMaxBufferedPlaintextBytes(): Long =
@@ -111,9 +113,9 @@ class EncryptionManager(
     }
 
     /**
-     * Encrypts a file using in-memory processing.
-     * Suitable for small files. Writes beyond `maxBufferedPlaintextBytes` throw
-     * [ProtectedDataTooLargeException].
+     * Encrypts a file using in-memory processing: the plaintext is buffered and encrypted at
+     * `close()`. Suitable for small files. Writes beyond `maxBufferedPlaintextBytes` throw
+     * [ProtectedDataTooLargeException]. Use [encryptToFileStream] for large files.
      */
     fun encryptToFile(file: File): OutputStream {
         val encryptedContent = encryptionProvider.encrypt(file);
@@ -121,7 +123,9 @@ class EncryptionManager(
     }
 
     /**
-     * Decrypts a file using in-memory processing.
+     * Decrypts a file using in-memory processing: the whole content is verified before the
+     * plaintext is returned, and the whole plaintext is held in memory. Use [decryptFromFileStream]
+     * for large files.
      */
     fun decryptFromFile(file: File): InputStream {
         return encryptionProvider.decrypt(file)
@@ -129,9 +133,10 @@ class EncryptionManager(
 
     /**
      * Encrypts a file using streaming processing. Throws UnsupportedOperationException if the
-     * provider doesn't support streaming. For RAW_HYBRID the plaintext is still buffered until
-     * `close()` (full streaming is planned), so writes beyond `maxBufferedPlaintextBytes` throw
-     * [ProtectedDataTooLargeException].
+     * provider doesn't support streaming. For RAW_HYBRID the content is encrypted in 64 KiB segments
+     * as it is written, so memory use does not depend on the file size; the last segment is written
+     * by `close()`. If writing fails, the partial file cannot be decrypted and should be deleted
+     * ([encryptFile] does this with a temporary file).
      */
     fun encryptToFileStream(file: File): OutputStream {
         return encryptionProvider.encryptStream(file)
@@ -181,7 +186,10 @@ class EncryptionManager(
     }
 
     /**
-     * Decrypts a file using streaming processing.
+     * Decrypts a file using streaming processing. For RAW_HYBRID each 64 KiB segment is verified
+     * before its plaintext is returned, with constant memory. If a later segment is modified,
+     * missing, or truncated, `read()` throws IOException; the data returned before came from
+     * verified segments.
      */
     fun decryptFromFileStream(file: File): InputStream {
         return encryptionProvider.decryptStream(file)
