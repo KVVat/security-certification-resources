@@ -47,7 +47,8 @@ class ProtectedDataTooLargeException(val limitBytes: Long) : IOException(
  *   [RawHybridKeyPolicy.UserAuthentication] the authentication timeout passed).
  * @property deferred Files not re-wrapped because a key they need cannot be used now (see
  *   [ProtectedDataUnavailableException]). They are re-wrapped by a sweep after the next unlock or
- *   user authentication.
+ *   user authentication. When the configured key itself cannot be used now, the sweep stops at the
+ *   first such file ([stoppedEarly]), so this is 1 and the files that wait are in [remaining].
  * @property unrecoverable Files whose key no longer exists on this device (see
  *   [ProtectedDataKeyLostException]). They can never be decrypted or re-wrapped, and are not
  *   counted in [remaining].
