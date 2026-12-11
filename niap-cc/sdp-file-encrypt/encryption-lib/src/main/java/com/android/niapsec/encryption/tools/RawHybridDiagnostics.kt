@@ -59,4 +59,32 @@ object RawHybridDiagnostics {
      */
     @Volatile
     var forceLockedWritePath: Boolean = false
+
+    /**
+     * When true (default), every seal or unseal of a DEK is followed by one explicit garbage
+     * collection on a background thread (debounced), so that Java-heap copies made outside the
+     * library (for example inside the Keystore JCA provider) are released within seconds. Set it to
+     * false only to measure what the sweep removes.
+     */
+    @Volatile
+    var heapSweepEnabled: Boolean = true
+
+    /** Delay between the last operation of a burst and the explicit GC (default 1 s). */
+    @Volatile
+    var heapSweepDelayMs: Long = 1_000L
+
+    /** Longest time a continuous burst of operations can postpone the GC (default 5 s). */
+    @Volatile
+    var heapSweepMaxDeferMs: Long = 5_000L
+
+    /** Number of explicit GCs run by the sweep so far (read-only for tests and audits). */
+    val heapSweepRuns = AtomicInteger(0)
+
+    /**
+     * [Audit only] Whether the 0x02 ephemeral private key is exported (PKCS#8) to an attached
+     * [SecurityAuditLogger.keyMaterialObserver]. Without an observer it is never exported. The export
+     * itself leaves a copy in the native heap, so audits can switch it off to check the production path.
+     */
+    @Volatile
+    var auditExportEphemeralPrivateKey: Boolean = true
 }

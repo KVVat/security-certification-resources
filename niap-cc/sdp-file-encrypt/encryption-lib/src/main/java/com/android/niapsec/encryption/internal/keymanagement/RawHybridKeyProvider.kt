@@ -23,6 +23,7 @@ import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
 import com.android.niapsec.encryption.api.RawHybridEnvelopeMode
+import com.android.niapsec.encryption.internal.HeapResidueSweeper
 import com.android.niapsec.encryption.internal.ZeroizingCipherDecryptInputStream
 import com.android.niapsec.encryption.internal.ZeroizingCipherEncryptOutputStream
 import com.android.niapsec.encryption.internal.clearCipherState
@@ -83,7 +84,9 @@ import javax.crypto.spec.GCMParameterSpec
  * returned from Keystore, so it can remain in keystore2 / the KeyMint HAL until the OS zeroizes
  * those buffers. For 0x02, Keystore only returns the ECDH shared secret on read. After every
  * Keystore operation that carries secret material, the library runs a residue flush (dummy
- * operations of the same shape) to overwrite the freed buffers.
+ * operations of the same shape) to overwrite the freed buffers. Copies in the app's Java heap that
+ * the library cannot zeroize (inside the Keystore JCA provider, or the software ephemeral key
+ * objects) are released by one explicit GC shortly after the operation ([HeapResidueSweeper]).
  *
  * [Compliance Note]
  * * **FCS_STG_EXT.2 (Encrypted Key Storage):**
@@ -99,6 +102,8 @@ import javax.crypto.spec.GCMParameterSpec
  *
  * * **FCS_CKM_EXT.4 (Key Destruction):**
  * - DEKs, KEKs and shared secrets are overwritten with zeros in `finally` blocks right after use.
+ * - Java-heap copies made outside the library are released by an explicit GC shortly after each
+ * seal or unseal ([HeapResidueSweeper]).
  * - Persistent keys are destroyed with `KeyStore.deleteEntry()`. The cached public key is
  * cleared from SharedPreferences ([destroy]).
  *
@@ -468,6 +473,7 @@ class RawHybridKeyProvider(
         } finally {
             SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(FORMAT_SYMMETRIC)} =====")
             flushKeystoreAesResidue(aesKey)
+            HeapResidueSweeper.schedule()
         }
     }
 
@@ -507,7 +513,12 @@ class RawHybridKeyProvider(
         } finally {
             SecurityAuditLogger.logLine("===== $op: seal DEK ${formatName(FORMAT_ASYMMETRIC)} =====")
             SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Public Key", ephemeralKeyPair?.public?.encoded)
-            val ephPrivBytes = ephemeralKeyPair?.private?.encoded
+            // The PKCS#8 export of the ephemeral private key exists only for audit tooling: the export
+            // leaves a copy in the native heap that the library cannot zeroize, so it runs only while a
+            // key-material observer is attached (never in production).
+            val ephPrivBytes = if (SecurityAuditLogger.keyMaterialObserver != null &&
+                RawHybridDiagnostics.auditExportEphemeralPrivateKey
+            ) ephemeralKeyPair?.private?.encoded else null
             SecurityAuditLogger.logKeyMaterial("Ephemeral Key Pair Private Key", ephPrivBytes)
             ephPrivBytes?.fill(0) // copy created only for audit logging
             SecurityAuditLogger.logKeyMaterial("Recipient UDR Key Pair (Public Key)", recipientPubKey.encoded)
@@ -518,6 +529,8 @@ class RawHybridKeyProvider(
             kek?.fill(0)
             kekSpec?.let { if (!it.isDestroyed) it.destroy() }
             wrapCipher?.let { clearCipherState(it) }
+            // The software provider's ephemeral key objects can only be released by GC.
+            HeapResidueSweeper.schedule()
         }
     }
 
@@ -539,6 +552,8 @@ class RawHybridKeyProvider(
         } finally {
             SecurityAuditLogger.logLine("===== $op: unseal DEK ${formatName(FORMAT_SYMMETRIC)} =====")
             flushKeystoreAesResidue(aesKey)
+            // The Keystore JCA provider keeps its own copies of the unwrapped DEK until GC.
+            HeapResidueSweeper.schedule()
         }
     }
 
@@ -580,6 +595,7 @@ class RawHybridKeyProvider(
             kek?.fill(0)
             kekSpec?.let { if (!it.isDestroyed) it.destroy() }
             unwrapCipher?.let { clearCipherState(it) }
+            HeapResidueSweeper.schedule()
         }
     }
 
